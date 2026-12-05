@@ -174,6 +174,27 @@ class TTLTests(unittest.TestCase):
             time.sleep(.05)
         else: self.fail(f"numeric-looking TEXT keys conflated: {rows}")
 
+    def test_text_affinity_declarations(self):
+        for name, dtype in [("char_ids", "CHAR(32)"), ("varchar_ids", "VARCHAR(100)"),
+                            ("clob_ids", "CLOB")]:
+            self.db.execute(f"CREATE TABLE {name}(id {dtype} PRIMARY KEY NOT NULL)")
+            self.db.execute("SELECT ttl_enable(?)", (name,))
+            with self.db:
+                self.db.executemany(f"INSERT INTO {name} VALUES (?)", [("001",),("1",)])
+                self.db.execute("SELECT ttl_set(?,?,?)", (name,"001",0))
+            end = time.monotonic() + 4
+            while time.monotonic() < end:
+                rows = self.db.execute(f"SELECT id FROM {name}").fetchall()
+                if rows == [("1",)]:
+                    break
+                time.sleep(.05)
+            else:
+                self.fail(f"{dtype} key did not expire: {rows}")
+        # SQLite checks INT before TEXT when determining affinity.
+        self.db.execute("CREATE TABLE misleading(id TEXTINT PRIMARY KEY NOT NULL)")
+        with self.assertRaises(sqlite3.Error):
+            self.db.execute("SELECT ttl_enable('misleading')")
+
     def test_text_collation_and_key_reuse(self):
         self.db.execute("CREATE TABLE names(id TEXT COLLATE NOCASE PRIMARY KEY NOT NULL) WITHOUT ROWID")
         self.db.execute("SELECT ttl_enable('names')")

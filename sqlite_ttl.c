@@ -58,7 +58,26 @@ static int has_registry(sqlite3 *db) {
     return rc==SQLITE_ROW ? 1 : rc==SQLITE_DONE ? 0 : -rc;
 }
 
-/* Only explicitly named, single-column INTEGER, TEXT or BLOB primary keys. */
+/* SQLite applies the INT affinity rule before CHAR/CLOB/TEXT. Keep
+   exact INTEGER and BLOB support; allow declarations with TEXT affinity
+   such as Django's CHAR(32) and VARCHAR(100). */
+static int contains_type(const char *type,const char *part) {
+    size_t n=strlen(part);
+    for(;*type;type++) {
+        if(!sqlite3_strnicmp(type,part,(int)n)) return 1;
+    }
+    return 0;
+}
+
+static int supported_key_type(const char *type) {
+    if(!type) return 0;
+    if(!sqlite3_stricmp(type,"INTEGER") || !sqlite3_stricmp(type,"BLOB")) return 1;
+    if(contains_type(type,"INT")) return 0;
+    return contains_type(type,"CHAR") || contains_type(type,"CLOB") ||
+           contains_type(type,"TEXT");
+}
+
+/* Only explicitly named, single-column INTEGER, text-affinity or BLOB primary keys. */
 static int table_pk(sqlite3 *db, const char *name, char **out) {
     sqlite3_stmt *s = NULL;
     int rc, count = 0;
@@ -74,7 +93,7 @@ static int table_pk(sqlite3 *db, const char *name, char **out) {
         if (sqlite3_column_int(s,2)) {
             count++;
             const char *type = (const char *)sqlite3_column_text(s,1);
-            if (count == 1 && type && (!sqlite3_stricmp(type,"INTEGER") || !sqlite3_stricmp(type,"TEXT") || !sqlite3_stricmp(type,"BLOB")))
+            if (count == 1 && supported_key_type(type))
                 *out = sqlite3_mprintf("%s", sqlite3_column_text(s,0));
         }
         rc = SQLITE_OK;
@@ -285,7 +304,7 @@ static void enable(sqlite3_context *ctx,int argc,sqlite3_value **v) {
     const char *table=(const char *)sqlite3_value_text(v[0]);
     char *pk=NULL;
     int rc=table_pk(db,table,&pk);
-    if(rc!=SQLITE_OK) { error(ctx,rc,"TTL requires an ordinary table with a single INTEGER, TEXT or BLOB PRIMARY KEY"); return; }
+    if(rc!=SQLITE_OK) { error(ctx,rc,"TTL requires an ordinary table with a single INTEGER, text-affinity or BLOB PRIMARY KEY"); return; }
     rc=start(c);
     if(rc!=SQLITE_OK) { sqlite3_free(pk); error(ctx,rc,"TTL requires a writable file database and worker thread"); return; }
     rc=exec(db,"SAVEPOINT ttl_enable");

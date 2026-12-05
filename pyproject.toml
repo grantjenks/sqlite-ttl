@@ -21,6 +21,9 @@ classifiers = [
     "Topic :: Database",
 ]
 
+[project.optional-dependencies]
+django = ["Django>=5.2"]
+
 [project.urls]
 Repository = "https://github.com/grantjenks/sqlite-ttl"
 
@@ -28,4 +31,4 @@ Repository = "https://github.com/grantjenks/sqlite-ttl"
 sqlite3ttl = "sqlite3ttl.__main__:main"
 
 [tool.setuptools]
-packages = ["sqlite3ttl"]
+packages = ["sqlite3ttl", "sqlite3ttl.django"]

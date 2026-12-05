@@ -7,6 +7,7 @@ include benchmark.py
 include test_ttl.py
 include test_guard.py
 include test_packaging.py
+include test_django.py
 recursive-include vendor *.h *.md
 global-exclude *.dylib *.so *.dll
 include LICENSE

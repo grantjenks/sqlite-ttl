@@ -1,11 +1,13 @@
-# Django Integration (Proposed)
+# Django Integration (Experimental)
 
 SQLite TTL is useful for Django models whose records are short-lived:
 sessions, cache entries, temporary uploads, tokens that are not relied on
 for authorization, and transient records. The database should do the work of
 deleting them rather than an additional Django management job.
 
-This interface is a design proposal, not part of the current release.
+The development branch implements automatic connection loading and support
+for SQLite text-affinity primary keys. These changes are not published yet.
+The model helper and migration interfaces below remain proposals.
 
 ## Installation
 
@@ -18,7 +20,7 @@ INSTALLED_APPS = [
 ]
 ```
 
-Its AppConfig would register a receiver for Django's
+Its AppConfig registers a receiver for Django's
 [`connection_created` signal](https://docs.djangoproject.com/en/stable/ref/signals/#connection-created).
 For SQLite connections it calls `sqlite3ttl.load(connection.connection)`.
 Other database backends are left alone. This avoids replacing the default
@@ -90,12 +92,10 @@ Django's default SQLite AutoField and BigAutoField use integer keys.
 Django's SQLite UUIDField uses a textual `char(32)` declaration and the ORM
 prepares a UUID into its hex representation. CharField may use `varchar(N)`.
 
-The native extension currently accepts explicitly declared INTEGER, TEXT,
-or BLOB primary keys, not arbitrary declarations with text affinity.
-Before promising support for Django UUIDField and CharField, extend key
-registration to accept suitable SQLite affinities, validate their stored
-types, and test ORM key conversions. Composite primary keys are out of scope
-for the first version.
+The development branch now accepts TEXT-affinity declarations such as
+CHAR(32), VARCHAR(100), and CLOB in addition to INTEGER and BLOB. Tests
+exercise real Django UUIDField and CharField models across two database
+aliases. Composite primary keys remain out of scope.
 
 ## Deletion and Migrations
 
@@ -119,11 +119,11 @@ metadata behind.
 
 ## First Version
 
-- Add an optional Django AppConfig and connection receiver.
-- Support explicit registration and migration-safe unregister/rebind.
-- Add the instance-based `set_ttl` and `clear_ttl` functions.
-- Support common integer and UUID primary keys.
-- Test transaction rollback, multiple aliases, routing, table rebuilds,
+- [x] Add an optional Django AppConfig and connection receiver.
+- [ ] Support explicit registration and migration-safe unregister/rebind.
+- [ ] Add the instance-based `set_ttl` and `clear_ttl` functions.
+- [x] Support common integer and UUID primary keys.
+- [ ] Test transaction rollback, multiple aliases, routing, table rebuilds,
   deletion behavior and process lifecycle using a real Django application.
 
 Django should remain a thin integration layer. The native extension is still

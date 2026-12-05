@@ -105,7 +105,7 @@ extension loading enabled are required. The Windows matrix tests Python
 - [Implementation Details](https://github.com/grantjenks/sqlite-ttl/blob/main/docs/implementation.md): Metadata, background worker, and transactions.
 - [Performance](https://github.com/grantjenks/sqlite-ttl/blob/main/docs/performance.md): Benchmarks and tradeoffs.
 - [Development](https://github.com/grantjenks/sqlite-ttl/blob/main/docs/development.md): Building, testing, and releasing.
-- [Django Integration (Proposed)](https://github.com/grantjenks/sqlite-ttl/blob/main/docs/django.md): Design for optional Django bindings.
+- [Django Integration (Experimental)](https://github.com/grantjenks/sqlite-ttl/blob/main/docs/django.md): Optional connection setup and proposed model bindings.
 
 SQLite TTL is actively developed on [GitHub](https://github.com/grantjenks/sqlite-ttl).
 Please report bugs and suggestions in the [Issue Tracker](https://github.com/grantjenks/sqlite-ttl/issues).

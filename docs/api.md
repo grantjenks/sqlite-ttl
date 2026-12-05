@@ -9,7 +9,9 @@ on invalid arguments or database errors.
 ### ttl_enable(table)
 
 Register a table in the main database for expiration. The table must exist
-and have a single explicitly declared INTEGER, TEXT or BLOB primary key.
+and have a single explicitly declared INTEGER, TEXT or BLOB primary key. The development
+branch also accepts declarations with TEXT affinity (for example CHAR(32) and
+VARCHAR(100)).
 Registration creates internal metadata and triggers but does not change the
 table's columns or indexes. Calling it again validates an existing
 registration. Returns 1 on success.
