@@ -1,12 +1,13 @@
 """Demonstrate the C extension with only the standard Python sqlite3 adapter."""
 import pathlib
+import sys
+from contextlib import closing
 import sqlite3
 import tempfile
 import time
 
-EXTENSION = next(pathlib.Path(__file__).resolve().parent.glob("sqlite-ttl.*lib"), None)
-if EXTENSION is None:
-    EXTENSION = pathlib.Path(__file__).resolve().parent / "sqlite-ttl.so"
+SUFFIX = ".dll" if sys.platform == "win32" else ".dylib" if sys.platform == "darwin" else ".so"
+EXTENSION = pathlib.Path(__file__).resolve().parent / ("sqlite-ttl" + SUFFIX)
 
 def connect(path):
     db = sqlite3.connect(path, timeout=3)
@@ -38,7 +39,7 @@ def main():
         db.close()
         time.sleep(3)
         # A nonparticipating connection shows no thread ran after close.
-        with sqlite3.connect(path) as raw:
+        with closing(sqlite3.connect(path)) as raw:
             assert raw.execute("SELECT * FROM sessions").fetchall() == [(2, "permanent")]
         # One-time opt-in makes future sqlite3.connect() calls participate.
         bootstrap = connect(pathlib.Path(directory) / "bootstrap.db")

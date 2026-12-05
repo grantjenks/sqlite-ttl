@@ -5,7 +5,7 @@ import sqlite3
 import sys
 import threading
 
-__version__ = "0.1.0b0"
+__version__ = "0.2.0b0"
 __all__ = ["install", "load"]
 
 _install_lock = threading.Lock()
@@ -13,7 +13,7 @@ _installed = False
 
 
 def _extension_path():
-    suffix = ".dylib" if sys.platform == "darwin" else ".so"
+    suffix = {"darwin": ".dylib", "win32": ".dll"}.get(sys.platform, ".so")
     path = Path(__file__).resolve().parent / ("sqlite-ttl" + suffix)
     if not path.is_file():
         raise RuntimeError(

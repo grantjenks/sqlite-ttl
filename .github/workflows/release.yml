@@ -61,6 +61,14 @@ jobs:
             platform: macos
             arch: x86_64
             build: "cp312-*"
+          - runner: windows-2025
+            platform: windows
+            arch: AMD64
+            build: "cp311-* cp312-* cp313-* cp314-*"
+          - runner: windows-11-arm
+            platform: windows
+            arch: ARM64
+            build: "cp311-* cp312-* cp313-* cp314-*"
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -68,6 +76,7 @@ jobs:
           name: sdist
           path: sdist
       - name: Unpack the single source distribution
+        shell: bash
         run: |
           mkdir source
           tar -xzf sdist/*.tar.gz -C source --strip-components=1
@@ -85,7 +94,16 @@ jobs:
           CIBW_MANYLINUX_AARCH64_IMAGE: quay.io/pypa/manylinux_2_28_aarch64@sha256:30c76996869faa6f490fd7f77ba3f67a87618addce04f32e7c5ce0e012777b46
           CIBW_MUSLLINUX_X86_64_IMAGE: quay.io/pypa/musllinux_1_2_x86_64@sha256:2454dbb78e7ce3bc46ecdaf503d16b54cf01b334b2b445e1d323d8b86be48894
           CIBW_MUSLLINUX_AARCH64_IMAGE: quay.io/pypa/musllinux_1_2_aarch64@sha256:7d5d2e0dea0621ba2d623a0ddf04d442892d67aeb04e2178b5579ed676dd80b0
-          CIBW_TEST_COMMAND_LINUX: python -I {package}/test_packaging.py && python -I {package}/test_guard.py
+          CIBW_TEST_COMMAND_LINUX: >-
+            if python -c 'import sqlite3,sys; sys.exit(not hasattr(sqlite3.Connection,"enable_load_extension"))'; then
+              python -I "{package}/test_packaging.py" && python -I "{package}/test_guard.py";
+            else
+              version=$(python -c 'import sys; print("%d.%d" % sys.version_info[:2])') &&
+              unset VIRTUAL_ENV &&
+              uv run --no-project --managed-python --python "$version" --with "{wheel}" python -I "{package}/test_packaging.py" &&
+              uv run --no-project --managed-python --python "$version" --with "{wheel}" python -I "{package}/test_guard.py";
+            fi
+          CIBW_TEST_COMMAND_WINDOWS: python -I "{package}/test_packaging.py" && python -I "{package}/test_guard.py"
           CIBW_ENVIRONMENT_MACOS: MACOSX_DEPLOYMENT_TARGET=11.0
           # Python.org macOS installers omit the SQLite extension loading API.
           # The repaired wheels get full functional tests on extension-enabled
@@ -114,7 +132,9 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install twine
-      - run: python -m twine check --strict dist/*.whl
+      - name: Check repaired wheel metadata
+        shell: bash
+        run: python -m twine check --strict dist/*.whl
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wheels-${{ matrix.platform }}-${{ matrix.arch }}

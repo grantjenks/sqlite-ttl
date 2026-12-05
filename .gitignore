@@ -1,5 +1,6 @@
 *.dylib
 *.so
+*.dll
 __pycache__/
 *.db
 *.db-wal

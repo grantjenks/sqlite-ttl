@@ -130,7 +130,10 @@ class GuardTests(unittest.TestCase):
                 proc.kill()
                 proc.communicate()
                 raise
-            self.assertEqual(proc.returncode, 0, stderr)
+            # TerminateProcess is abrupt on Windows (unlike POSIX SIGTERM).
+            # Ctrl+C/Ctrl+Break in a real console uses the CLI signal handler.
+            if sys.platform != "win32":
+                self.assertEqual(proc.returncode, 0, stderr)
             self.assertIn("Maintaining", stdout)
 
 

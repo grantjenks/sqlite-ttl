@@ -22,6 +22,8 @@ jobs:
             arch: x86_64
           - os: macos-15
             arch: arm64
+          - os: windows-2025
+            arch: AMD64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -32,6 +34,7 @@ jobs:
           version: "0.11.21"
           enable-cache: false
       - name: Test native code using SQLite-enabled CPython
+        if: runner.os != 'Windows'
         run: |
           uv python install 3.12
           uv run --no-project --managed-python --python 3.12 make test CPPFLAGS=-Ivendor PYTHON=python
@@ -40,13 +43,23 @@ jobs:
         with:
           output-dir: dist
         env:
-          CIBW_BUILD: "cp312-manylinux* cp312-macosx*"
+          CIBW_BUILD: "cp312-manylinux* cp312-macosx* cp312-win*"
           CIBW_ARCHS: ${{ matrix.arch }}
           CIBW_MANYLINUX_X86_64_IMAGE: quay.io/pypa/manylinux_2_28_x86_64@sha256:d325f4e0a9735c2dd2f37e20ebd5e3c062ad21de0f33cdb8b932d094662f0c05
           CIBW_ENVIRONMENT_MACOS: MACOSX_DEPLOYMENT_TARGET=11.0
-          CIBW_TEST_COMMAND_LINUX: python -I {package}/test_packaging.py && python -I {package}/test_guard.py
+          CIBW_TEST_COMMAND_LINUX: >-
+            if python -c 'import sqlite3,sys; sys.exit(not hasattr(sqlite3.Connection,"enable_load_extension"))'; then
+              python -I "{package}/test_packaging.py" && python -I "{package}/test_guard.py";
+            else
+              version=$(python -c 'import sys; print("%d.%d" % sys.version_info[:2])') &&
+              unset VIRTUAL_ENV &&
+              uv run --no-project --managed-python --python "$version" --with "{wheel}" python -I "{package}/test_packaging.py" &&
+              uv run --no-project --managed-python --python "$version" --with "{wheel}" python -I "{package}/test_guard.py";
+            fi
+          CIBW_TEST_COMMAND_WINDOWS: python -I "{package}/test_packaging.py" && python -I "{package}/test_guard.py"
           CIBW_TEST_COMMAND_MACOS: python -I -c "import sqlite3ttl; assert sqlite3ttl.__version__"
       - name: Test installed wheel using SQLite-enabled CPython
+        if: runner.os != 'Windows'
         run: |
           wheels=("$GITHUB_WORKSPACE"/dist/*.whl)
           test "${#wheels[@]}" = 1

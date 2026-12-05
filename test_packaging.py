@@ -3,6 +3,9 @@
 Run with python -I test_packaging.py after installing the package.
 """
 import sqlite3
+import shutil
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -14,7 +17,7 @@ import sqlite3ttl
 
 class PackageTest(unittest.TestCase):
     def test_install_and_load(self):
-        self.assertEqual(sqlite3ttl.__version__, "0.1.0b0")
+        self.assertEqual(sqlite3ttl.__version__, "0.2.0b0")
         with closing(sqlite3.connect(":memory:")) as unregistered:
             with self.assertRaisesRegex(sqlite3.OperationalError, "no such function"):
                 unregistered.execute("SELECT ttl_status()")
@@ -37,6 +40,20 @@ class PackageTest(unittest.TestCase):
                     time.sleep(0.05)
             finally:
                 db.close()
+
+
+    @unittest.skipUnless(sys.platform == "win32", "Native DLL lifecycle coverage on Windows")
+    def test_native_windows_suite(self):
+        # Run the native demo and lifecycle suite against the DLL from the
+        # installed wheel, isolated from any source-directory package shadowing.
+        source = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            for name in ("demo.py", "test_ttl.py"):
+                shutil.copy2(source / name, path)
+            shutil.copy2(sqlite3ttl._extension_path(), path)
+            subprocess.run([sys.executable, "-m", "unittest", "-v", "test_ttl"],
+                           cwd=path, check=True)
 
 
 if __name__ == "__main__":

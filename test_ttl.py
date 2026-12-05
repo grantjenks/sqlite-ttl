@@ -1,4 +1,5 @@
 import pathlib
+from contextlib import closing
 import sqlite3
 import subprocess
 import sys
@@ -105,7 +106,7 @@ class TTLTests(unittest.TestCase):
             self.set(1, 1)
         self.db.close()
         time.sleep(2)
-        with sqlite3.connect(self.path) as raw:
+        with closing(sqlite3.connect(self.path)) as raw:
             self.assertEqual(raw.execute("SELECT count(*) FROM items").fetchone()[0],2)
         self.db = connect(self.path)
         self.eventually([2])

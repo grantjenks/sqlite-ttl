@@ -6,7 +6,7 @@ SQLite is an excellent embedded database. I'd like to be able to take any existi
 
 The idea is to make expiration work more like auto-vacuum: configure it once and let maintenance happen automatically.
 
-**Status:** v0.1.0 beta. Native C maintenance, Python installation helpers, a guarded connection and a standalone maintenance command. The extension is not intended for production-critical data or hard security deadlines yet.
+**Status:** v0.2.0 beta. Native C maintenance, Python installation helpers, a guarded connection and a standalone maintenance command. The extension is not intended for production-critical data or hard security deadlines yet.
 
 ## Quickstart
 
@@ -46,7 +46,7 @@ db.close()
 
 The Python code never runs a cleanup job. The native extension does that automatically, even while Python sleeps. There is no replacement SQLite adapter and no changes to ordinary SQL queries.
 
-The first release is a beta (PEP 440 version `0.1.0b0`). If the PyPI upload is still pending, download a wheel or source distribution from the [GitHub release](https://github.com/grantjenks/sqlite-ttl/releases).
+This release is a beta (PEP 440 version `0.2.0b0`). If the PyPI upload is still pending, download a wheel or source distribution from the [GitHub release](https://github.com/grantjenks/sqlite-ttl/releases).
 
 ## UUID Primary Keys
 
@@ -82,7 +82,7 @@ import tempfile
 import time
 from pathlib import Path
 
-extension = Path("sqlite-ttl.dylib").resolve()  # .so on Linux
+extension = Path("sqlite-ttl.dylib").resolve()  # .so on Linux, .dll on Windows
 
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp) / "example.db"
@@ -129,7 +129,7 @@ I'd like `sqlite3ttl` to be primarily distributed as a Python package, while kee
 
 The package:
 
-- Ship precompiled native SQLite loadable extensions in platform-specific wheels, initially Linux and macOS.
+- Ship precompiled native SQLite loadable extensions in platform-specific wheels for Linux, macOS, and Windows.
 - Build the extension from C when installing from source.
 - Locate the bundled shared library using Python's package resources.
 - Offer `sqlite3ttl.install()` to register the native extension once for all future connections opened by the standard `sqlite3` module. Internally, it can load the bundled library on a temporary bootstrap connection, invoke `ttl_auto_register()`, then close that connection.
@@ -137,7 +137,7 @@ The package:
 - Keep loading explicit rather than silently modifying process-wide SQLite behavior on import. An import alone can expose the helpers; one call to `install()` opts in automatically for future connections.
 - Disable native extension loading after loading the bundled library (the Python adapter has no getter for the previous policy). Report a clear error if the installed adapter does not support native extension loading.
 
-No Python thread, Python callbacks, monkey-patching, or custom connection wrapper should be necessary for ordinary maintenance. The Python package is a small distribution and initialization layer, not the implementation. The native extension should use SQLite's extension API rather than linking a second copy of SQLite into the application.
+No Python maintenance thread, Python callbacks, monkey-patching, or custom connection wrapper should be necessary for ordinary maintenance. The Python package is a small distribution and initialization layer, not the implementation. The native extension should use SQLite's extension API rather than linking a second copy of SQLite into the application.
 
 ## Build and Run
 
@@ -149,16 +149,18 @@ make demo
 make test
 ```
 
-On macOS, the SDK SQLite header disables extension loading. Use upstream SQLite development headers and a Python build that supports SQLite extensions. Tested on Apple Silicon with MacPorts headers and CPython 3.14 managed by uv:
+On macOS, the SDK SQLite header disables extension loading. Use the vendored upstream SQLite development headers and a Python build that supports SQLite extensions. Tested on Apple Silicon with MacPorts headers and CPython 3.14 managed by uv:
 
 ```sh
 make CPPFLAGS=-Ivendor
 make demo test PYTHON='uv run --no-project --python 3.14 python'
 ```
 
+On Windows, build from source with a Visual Studio C/C++ compiler toolchain using `python -m pip install .` (the package builds the native DLL).
+
 The beta polls every 100 ms and deletes at most 100 rows per transaction by default; both are configurable. Time is whole Unix seconds. Implemented SQL APIs: `ttl_enable(table)`, `ttl_set(table, id, integer_seconds)`, `ttl_clear(table, id)`, `ttl_status()`, `ttl_auto_register()`, and `ttl_config(name[, value])`.
 
-This is soft TTL: an expired row remains visible until maintenance deletes it. The beta supports ordinary writable file databases, a single explicit INTEGER, TEXT, or BLOB PRIMARY KEY, pthreads, schemas without connection-specific custom functions or collations, and trusted application-managed databases. Python ≥3.9 with SQLite ≥3.31 and extension loading enabled is required. macOS and Linux are the initial targets. Do not fork after loading the extension; use spawn or exec and fresh connections in the child. Do not rename or replace a live database file, and configure TTL before opening multiple participating connections. Connection-specific custom functions and collations are not supported. An expired row blocked by a constraint or trigger retains its deadline and may delay later expirations; health status reports the failure.
+This is soft TTL: an expired row remains visible until maintenance deletes it. The beta supports ordinary writable file databases, a single explicit INTEGER, TEXT, or BLOB PRIMARY KEY, native platform threads, schemas without connection-specific custom functions or collations, and trusted application-managed databases. Python ≥3.9 with SQLite ≥3.31 and extension loading enabled is required; the Windows wheel matrix tests CPython 3.11–3.14. Linux, macOS, and Windows are supported targets; Windows normally requires official CPython 3.11 or later for loadable SQLite extension support. On Unix, do not fork after loading the extension; use spawn or exec and fresh connections in the child. Do not rename or replace a live database file, and configure TTL before opening multiple participating connections. Connection-specific custom functions and collations are not supported. An expired row blocked by a constraint or trigger retains its deadline and may delay later expirations; health status reports the failure.
 
 ## Why Not Virtual Tables?
 
@@ -233,7 +235,7 @@ The desired lifecycle is automatic: opening the first participating connection t
 - Catch up after downtime or application restart. Coordinate competing processes with ordinary SQLite write transactions.
 - A standalone maintenance executable is optional for databases that must expire rows even while the application is stopped.
 
-The database file cannot load native code by itself; applications must explicitly load or register the extension. Once registered, no user-installed timer, cleanup hook, or repeated start call should be necessary. SQLite must support threaded use. Initially limit support to normal writable file databases.
+The database file cannot load native code by itself; applications must explicitly load or register the extension. Once registered, no user-installed timer, cleanup hook, or repeated start call should be necessary. SQLite must support threaded use. The worker uses pthreads on Unix and native Windows threads, SRW locks and condition variables on Windows. Initially limit support to normal writable file databases.
 
 ### Why Not a Commit Hook?
 
@@ -311,7 +313,7 @@ sqlite3ttl example.db
 # Or: python -m sqlite3ttl example.db
 ```
 
-The command accepts one or more existing configured databases, reports maintenance errors, and stops cleanly on SIGINT/SIGTERM. The process only holds SQLite connections; expiry is still performed by C.
+The command accepts one or more existing configured databases, reports maintenance errors, and stops cleanly on SIGINT/SIGTERM (Ctrl+C or Ctrl+Break on Windows). The process only holds SQLite connections; expiry is still performed by C.
 
 ## Row Identity and Schema Changes
 

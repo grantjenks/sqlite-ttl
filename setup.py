@@ -2,9 +2,11 @@
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import sysconfig
+import tempfile
 
 from setuptools import Distribution, setup
 from setuptools.command.build_py import build_py
@@ -19,7 +21,9 @@ def native_name():
         return "sqlite-ttl.dylib"
     if sys.platform.startswith("linux"):
         return "sqlite-ttl.so"
-    raise RuntimeError("sqlite3ttl currently builds on macOS and Linux only")
+    if sys.platform == "win32":
+        return "sqlite-ttl.dll"
+    raise RuntimeError("sqlite3ttl currently builds on macOS, Linux, and Windows only")
 
 
 class NativeDistribution(Distribution):
@@ -34,6 +38,30 @@ class BuildPy(build_py):
         super().run()
         output = Path(self.build_lib) / "sqlite3ttl" / native_name()
         output.parent.mkdir(parents=True, exist_ok=True)
+        if sys.platform == "win32":
+            # Setuptools discovers Visual Studio and configures the native
+            # compiler/linker for the current Python's target architecture.
+            # The resulting DLL has no dependency on any Python or SQLite ABI.
+            from setuptools._distutils._msvccompiler import MSVCCompiler
+
+            compiler = MSVCCompiler()
+            compiler.initialize()
+            with tempfile.TemporaryDirectory() as temporary_dir:
+                temporary = Path(temporary_dir)
+                objects = compiler.compile(
+                    [str(ROOT / "sqlite_ttl.c")],
+                    output_dir=str(temporary),
+                    include_dirs=[str(ROOT / "vendor")],
+                    extra_postargs=["/std:c11"],
+                )
+                # Keep the generated import library and .exp outside the wheel.
+                dll = temporary / native_name()
+                compiler.link_shared_object(
+                    objects, str(dll),
+                    build_temp=str(temporary),
+                )
+                shutil.copy2(dll, output)
+            return
         cc = shlex.split(os.environ.get("CC", sysconfig.get_config_var("CC") or "cc"))
         cppflags = shlex.split(os.environ.get("CPPFLAGS", ""))
         cflags = shlex.split(os.environ.get("CFLAGS", "-O2"))

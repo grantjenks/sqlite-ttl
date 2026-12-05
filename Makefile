@@ -12,7 +12,7 @@ endif
 
 .PHONY: all demo test clean
 all: sqlite-ttl.$(EXT)
-sqlite-ttl.$(EXT): sqlite_ttl.c
+sqlite-ttl.$(EXT): sqlite_ttl.c ttl_platform.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -fPIC $(SHARED) -pthread -o $@ $<
 demo: all
 	$(PYTHON) demo.py

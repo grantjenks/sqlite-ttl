@@ -1,14 +1,12 @@
 #define _POSIX_C_SOURCE 200809L
 #include <sqlite3ext.h>
 SQLITE_EXTENSION_INIT1
-#include <pthread.h>
+#include "ttl_platform.h"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <limits.h>
 #include <stdint.h>
-#include <stdatomic.h>
-#include <unistd.h>
 
 #define POLL_MS 100
 #define BATCH 100
@@ -24,9 +22,9 @@ SQLITE_EXTENSION_INIT1
 typedef struct Worker Worker;
 struct Worker {
     char *path;
-    pthread_t thread;
-    pthread_mutex_t lock;
-    pthread_cond_t wake;
+    ttl_thread thread;
+    ttl_mutex lock;
+    ttl_cond wake;
     int stop, refs;
     sqlite3_int64 last_check;
     int last_rc;
@@ -39,10 +37,9 @@ typedef struct {
     int refs;
 } Context;
 
-static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
+static ttl_mutex registry_lock = TTL_MUTEX_INITIALIZER;
 static Worker *workers;
-static atomic_int owner_pid;
-static _Thread_local int internal_connection;
+static TTL_THREAD_LOCAL int internal_connection;
 /* Signature expected by sqlite3_auto_extension. */
 static int initialize(sqlite3 *db,char **err,const sqlite3_api_routines *api);
 
@@ -190,14 +187,14 @@ static int sweep(sqlite3 *db,int batch) {
     return rc;
 }
 
-static void *run_worker(void *arg) {
+static TTL_THREAD_RETURN TTL_THREAD_CALL run_worker(void *arg) {
     Worker *w=arg;
     sqlite3 *db=NULL;
     internal_connection=1;
     int rc=SQLITE_ERROR;
-    pthread_mutex_lock(&w->lock);
+    ttl_mutex_lock(&w->lock);
     while (!w->stop) {
-        pthread_mutex_unlock(&w->lock);
+        ttl_mutex_unlock(&w->lock);
         if(!db) {
             rc=sqlite3_open_v2(w->path,&db,SQLITE_OPEN_READWRITE|SQLITE_OPEN_FULLMUTEX,NULL);
             if(rc==SQLITE_OK){
@@ -211,7 +208,7 @@ static void *run_worker(void *arg) {
         if(poll<10 || poll>60000) poll=POLL_MS;
         if(batch<1 || batch>10000) batch=BATCH;
         int result=rc==SQLITE_OK ? sweep(db,batch) : rc;
-        pthread_mutex_lock(&w->lock);
+        ttl_mutex_lock(&w->lock);
         w->last_rc=result;
         if (result==SQLITE_OK) { w->last_check=now(); w->failures=0; }
         else if(w->failures<ULONG_MAX) w->failures++;
@@ -221,16 +218,11 @@ static void *run_worker(void *arg) {
             unsigned long delay=100UL << (w->failures>4?4:w->failures);
             if(delay>(unsigned long)poll) poll=(int)delay;
         }
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME,&ts);
-        ts.tv_sec+=poll/1000;
-        ts.tv_nsec+=(poll%1000)*1000000L;
-        if(ts.tv_nsec>=1000000000L) { ts.tv_sec++; ts.tv_nsec-=1000000000L; }
-        pthread_cond_timedwait(&w->wake,&w->lock,&ts);
+        ttl_cond_wait_ms(&w->wake,&w->lock,poll);
     }
-    pthread_mutex_unlock(&w->lock);
+    ttl_mutex_unlock(&w->lock);
     sqlite3_close(db);
-    return NULL;
+    return TTL_THREAD_RESULT;
 }
 
 static int start(Context *c) {
@@ -238,41 +230,46 @@ static int start(Context *c) {
     const char *path=sqlite3_db_filename(c->db,"main");
     if(!path || !*path || sqlite3_db_readonly(c->db,"main")!=0 || !sqlite3_threadsafe())
         return SQLITE_MISUSE;
-    pthread_mutex_lock(&registry_lock);
+    ttl_mutex_lock(&registry_lock);
     Worker *w=workers;
     while(w && strcmp(w->path,path)) w=w->next;
-    if(w) { w->refs++; c->worker=w; pthread_mutex_unlock(&registry_lock); return SQLITE_OK; }
+    if(w) { w->refs++; c->worker=w; ttl_mutex_unlock(&registry_lock); return SQLITE_OK; }
     w=calloc(1,sizeof(*w));
-    if(!w) { pthread_mutex_unlock(&registry_lock); return SQLITE_NOMEM; }
+    if(!w) { ttl_mutex_unlock(&registry_lock); return SQLITE_NOMEM; }
     w->path=sqlite3_mprintf("%s",path);
-    if(!w->path) { free(w); pthread_mutex_unlock(&registry_lock); return SQLITE_NOMEM; }
-    pthread_mutex_init(&w->lock,NULL);
-    pthread_cond_init(&w->wake,NULL);
+    if(!w->path) { free(w); ttl_mutex_unlock(&registry_lock); return SQLITE_NOMEM; }
+    if(ttl_mutex_init(&w->lock)) {
+        sqlite3_free(w->path); free(w); ttl_mutex_unlock(&registry_lock); return SQLITE_ERROR;
+    }
+    if(ttl_cond_init(&w->wake)) {
+        ttl_mutex_destroy(&w->lock);
+        sqlite3_free(w->path); free(w); ttl_mutex_unlock(&registry_lock); return SQLITE_ERROR;
+    }
     w->refs=1;
-    if(pthread_create(&w->thread,NULL,run_worker,w)) {
-        pthread_cond_destroy(&w->wake); pthread_mutex_destroy(&w->lock);
-        sqlite3_free(w->path); free(w); pthread_mutex_unlock(&registry_lock); return SQLITE_ERROR;
+    if(ttl_thread_create(&w->thread,run_worker,w)) {
+        ttl_cond_destroy(&w->wake); ttl_mutex_destroy(&w->lock);
+        sqlite3_free(w->path); free(w); ttl_mutex_unlock(&registry_lock); return SQLITE_ERROR;
     }
     w->next=workers; workers=w; c->worker=w;
-    pthread_mutex_unlock(&registry_lock);
+    ttl_mutex_unlock(&registry_lock);
     return SQLITE_OK;
 }
 static void release(void *ptr) {
     Context *c=ptr;
     if(--c->refs) return;
-    pthread_mutex_lock(&registry_lock);
+    ttl_mutex_lock(&registry_lock);
     Worker *w=c->worker;
     if(w && --w->refs==0) {
         Worker **p=&workers;
         while(*p!=w) p=&(*p)->next;
         *p=w->next;
-        pthread_mutex_lock(&w->lock); w->stop=1;
-        pthread_cond_signal(&w->wake); pthread_mutex_unlock(&w->lock);
-        pthread_join(w->thread,NULL);
-        pthread_cond_destroy(&w->wake); pthread_mutex_destroy(&w->lock);
+        ttl_mutex_lock(&w->lock); w->stop=1;
+        ttl_cond_signal(&w->wake); ttl_mutex_unlock(&w->lock);
+        ttl_thread_join(w->thread);
+        ttl_cond_destroy(&w->wake); ttl_mutex_destroy(&w->lock);
         sqlite3_free(w->path); free(w);
     }
-    pthread_mutex_unlock(&registry_lock);
+    ttl_mutex_unlock(&registry_lock);
     free(c);
 }
 
@@ -411,11 +408,11 @@ static void status(sqlite3_context *ctx,int argc,sqlite3_value **v) {
     Context *c=sqlite3_user_data(ctx);
     Worker *w=c->worker;
     if(!w) {sqlite3_result_text(ctx,"not running",-1,SQLITE_STATIC);return;}
-    pthread_mutex_lock(&w->lock);
+    ttl_mutex_lock(&w->lock);
     sqlite3_int64 last=w->last_check;
     int last_rc=w->last_rc;
     unsigned long failures=w->failures;
-    pthread_mutex_unlock(&w->lock);
+    ttl_mutex_unlock(&w->lock);
     sqlite3_stmt *stmt=NULL;
     int rc=sqlite3_prepare_v2(c->db,"SELECT min(expires_at) FROM main._ttl_entries",-1,&stmt,NULL);
     if(rc==SQLITE_OK) rc=sqlite3_step(stmt);
@@ -456,7 +453,7 @@ static void config(sqlite3_context *ctx,int argc,sqlite3_value **v) {
     if(rc==SQLITE_OK){sqlite3_bind_text(s,1,name,-1,SQLITE_TRANSIENT);sqlite3_bind_int64(s,2,val);rc=sqlite3_step(s);}
     sqlite3_finalize(s);
     if(rc==SQLITE_DONE){
-        if(c->worker){pthread_mutex_lock(&c->worker->lock);pthread_cond_signal(&c->worker->wake);pthread_mutex_unlock(&c->worker->lock);}
+        if(c->worker){ttl_mutex_lock(&c->worker->lock);ttl_cond_signal(&c->worker->wake);ttl_mutex_unlock(&c->worker->lock);}
         sqlite3_result_int64(ctx,val);
     } else error(ctx,rc,"could not persist TTL configuration");
 }
@@ -470,19 +467,17 @@ static void auto_register(sqlite3_context *ctx,int argc,sqlite3_value **v) {
 
 static int initialize(sqlite3 *db,char **err,const sqlite3_api_routines *api) {
     if(internal_connection) return SQLITE_OK;
-    int pid=(int)getpid(), expected=0;
-    atomic_compare_exchange_strong(&owner_pid,&expected,pid);
-    if(atomic_load(&owner_pid)!=pid) {
+    if(!ttl_process_ok()) {
         if(err) *err=api->mprintf("sqlite3ttl: forked process must exec or use spawn before opening SQLite connections");
         return SQLITE_MISUSE;
     }
-    pthread_mutex_lock(&registry_lock);
+    ttl_mutex_lock(&registry_lock);
     if (sqlite3_api && sqlite3_api != api) {
-        pthread_mutex_unlock(&registry_lock);
+        ttl_mutex_unlock(&registry_lock);
         return SQLITE_MISUSE;
     }
     if (!sqlite3_api) { SQLITE_EXTENSION_INIT2(api); }
-    pthread_mutex_unlock(&registry_lock);
+    ttl_mutex_unlock(&registry_lock);
     (void)err;
     Context *c=calloc(1,sizeof(*c)); if(!c) return SQLITE_NOMEM;
     c->db=db;c->refs=1;

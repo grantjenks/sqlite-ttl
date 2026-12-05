@@ -35,7 +35,10 @@ def main(argv=None):
 
     handlers = {}
     try:
-        for sig in (signal.SIGINT, signal.SIGTERM):
+        signals = [signal.SIGINT, signal.SIGTERM]
+        if hasattr(signal, "SIGBREAK"):
+            signals.append(signal.SIGBREAK)
+        for sig in signals:
             handlers[sig] = signal.signal(sig, request_stop)
         with contextlib.ExitStack() as stack:
             connections = []

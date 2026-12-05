@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sqlite3ttl"
-version = "0.1.0b0"
+version = "0.2.0b0"
 description = "Automatic row expiration for ordinary SQLite tables"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -17,6 +17,7 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Operating System :: MacOS :: MacOS X",
     "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
     "Topic :: Database",
 ]
 
