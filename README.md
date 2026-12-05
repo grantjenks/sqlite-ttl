@@ -19,7 +19,6 @@ CREATE TABLE sessions (
 );
 
 SELECT ttl_enable('sessions');
-SELECT ttl_start();
 
 BEGIN;
 INSERT INTO sessions VALUES (42, 'session data');
@@ -76,7 +75,7 @@ Maintenance is the interesting part of the project. I'd like to make it difficul
 
 ### A Background Worker
 
-The extension starts a worker using its own SQLite connection to the same database file. It reads the earliest deadline from the expiration index and sleeps until that deadline (with a bounded polling interval to discover changes from other connections).
+The extension automatically starts a worker thread inside the application process, using its own SQLite connection to the same database file. It reads the earliest deadline from the expiration index and sleeps until that deadline (with a bounded polling interval to discover changes from other connections).
 
 When there are due rows, it runs a small write transaction:
 
@@ -94,39 +93,23 @@ A worker connection must enable foreign-key enforcement and any other required c
 
 ### Startup and Shutdown
 
-- Start automatically when the extension is initialized for a configured writable file database, subject to an explicit opt-in policy.
-- Catch up after downtime or application restart.
-- Stop and join workers cleanly when their owning extension context closes. Avoid starting one worker per connection.
-- Coordinate multiple processes with ordinary SQLite transactions; a second worker must not act on a stale batch selected before acquiring the write lock.
-- Provide a standalone maintenance executable for databases that must expire rows even when no application has them open.
+The desired lifecycle is automatic: opening the first participating connection to a configured database starts maintenance, and closing the last participating connection stops it.
 
-There is no server in SQLite. A loadable extension cannot run while the process is stopped or the computer is asleep. A standalone daemon or scheduled process is needed for maintenance during that time. In-memory and unusual VFS databases are out of scope initially.
+- Register the extension once in the application process with [sqlite3_auto_extension()](https://sqlite.org/c3ref/auto_extension.html), or load it explicitly on each connection. Dynamic automatic registration requires keeping the extension library resident (see [persistent loadable extensions](https://sqlite.org/loadext.html)).
+- On initialization, inspect the database for persisted TTL configuration. Start maintenance when TTL is enabled; enabling it for the first time on an existing connection should also start maintenance.
+- Share one worker per supported database file per process, with a reference count of participating application connections. Exclude internal worker connections from automatic worker registration to prevent recursive startup.
+- Tie each participating connection's reference to an extension-owned SQL function registered using [sqlite3_create_function_v2()](https://sqlite.org/c3ref/create_function.html), whose destructor releases that reference when the connection is destroyed. Account for function replacement, initialization failures and deferred destruction with sqlite3_close_v2().
+- When the final reference is released, cancel pending waits and stop the worker promptly. Ensure shutdown cannot deadlock on locks held by a closing connection; verify worker lifetime, cancellation and library unload behavior before relying on this mechanism.
+- Catch up after downtime or application restart. Coordinate competing processes with ordinary SQLite write transactions.
+- A standalone maintenance executable is optional for databases that must expire rows even while the application is stopped.
+
+The database file cannot load native code by itself; applications must explicitly load or register the extension. Once registered, no user-installed timer, cleanup hook, or repeated start call should be necessary. SQLite must support threaded use. Initially limit support to normal writable file databases.
 
 ### Why Not a Commit Hook?
 
 SQLite's full [auto-vacuum](https://sqlite.org/pragma.html#pragma_auto_vacuum) runs at commit. That is the experience I'd like, but SQLite's [commit hook](https://sqlite.org/c3ref/commit_hook.html) cannot execute changes on the connection that invoked it. The progress handler has similar restrictions.
 
-### WAL-Hook Maintenance
-
-There is a particularly attractive option for WAL-mode databases: [sqlite3_wal_hook()](https://sqlite.org/c3ref/wal_hook.html) runs after a write commits and releases its write lock. Unlike the commit hook, this callback permits database reads and writes.
-
-Support a bounded, synchronous sweep after application commits, without requiring a background thread. A proposed mode setting:
-
-```sql
-SELECT ttl_config('maintenance', 'wal');
--- Alternatives: 'timer', 'hybrid', 'manual'.
-```
-
-- **WAL:** Sweep after write commits, subject to a minimum interval and batch/time budget.
-- **Timer:** Use a separate worker, including when the application is idle.
-- **Hybrid:** Sweep opportunistically after commits and use a timer to handle idle periods.
-- **Manual:** Run only when explicitly requested.
-
-Guard against recursive cleanup callbacks. Preserve automatic checkpoint behavior: SQLite's WAL hook and auto-checkpoint use the same callback slot, so they cannot be installed independently. Require explicit ownership of that hook, support cooperation with another host-owned hook, and do not silently replace an application's callback. Record cleanup failures separately from the already-committed application transaction.
-
-WAL-only maintenance does not run on read-only workload or while idle, and is connection-local. Non-WAL databases need another mode. A wrapper could also perform opportunistic cleanup between transactions without a worker thread.
-
-SQLite also provides [autovacuum_pages](https://sqlite.org/c3ref/autovacuum_pages.html), but it controls page reclamation rather than offering a general SQL maintenance callback. A virtual table's [xSync](https://sqlite.org/vtab.html) is a possible pre-commit mechanism for transactions that write that virtual table, not a general hook for ordinary tables.
+A WAL hook can perform post-commit maintenance, but that introduces callback ownership, recursion and checkpoint coordination, and misses idle databases. An auto-vacuum callback only controls page reclamation. Neither is needed for the initial design if the worker lifecycle is automatic.
 
 ## Fail-Safe Maintenance
 
@@ -190,8 +173,7 @@ Automatic maintenance must be safe under crash recovery, concurrent writes, rest
 - [ ] TTL for a single named integer primary key on existing tables.
 - [ ] Transactional set, clear, and deletion metadata cleanup.
 - [ ] Indexed, bounded expiration batches with ordinary SQLite deletes.
-- [ ] WAL-hook maintenance with bounded sweeps, recursion protection, and checkpoint coordination.
-- [ ] Automatically started background maintenance for supported file databases, with optional hybrid mode.
+- [ ] Automatically start one background maintenance worker per database per process, and stop it when the last participating connection is destroyed. Test registration, recursion prevention, bounded shutdown and extension lifetime.
 - [ ] Startup catch-up, clean shutdown, contention handling and recovery.
 - [ ] Expose maintenance status, next expiry, backlog age and last error.
 - [ ] Test crash/rollback, concurrent renewal, replacement and key reuse, schema changes, constraints, and worker failure.
