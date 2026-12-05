@@ -1,0 +1,430 @@
+#define _POSIX_C_SOURCE 200809L
+#include <sqlite3ext.h>
+SQLITE_EXTENSION_INIT1
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <limits.h>
+#include <stdint.h>
+
+#define POLL_MS 100
+#define BATCH 100
+#define SCHEMA "CREATE TABLE IF NOT EXISTS main._ttl_tables(" \
+ "name TEXT PRIMARY KEY, pk TEXT NOT NULL, token TEXT NOT NULL UNIQUE);" \
+ "CREATE TABLE IF NOT EXISTS main._ttl_entries(" \
+ "table_name TEXT NOT NULL,row_id INTEGER NOT NULL,set_at INTEGER NOT NULL," \
+ "ttl_seconds INTEGER NOT NULL,expires_at INTEGER NOT NULL," \
+ "PRIMARY KEY(table_name,row_id));" \
+ "CREATE INDEX IF NOT EXISTS main._ttl_due ON _ttl_entries(expires_at,table_name,row_id);"
+
+typedef struct Worker Worker;
+struct Worker {
+    char *path;
+    pthread_t thread;
+    pthread_mutex_t lock;
+    pthread_cond_t wake;
+    int stop, refs;
+    sqlite3_int64 last_check;
+    int last_rc;
+    Worker *next;
+};
+typedef struct {
+    sqlite3 *db;
+    Worker *worker;
+    int refs;
+} Context;
+
+static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
+static Worker *workers;
+static _Thread_local int internal_connection;
+/* Signature expected by sqlite3_auto_extension. */
+static int initialize(sqlite3 *db,char **err,const sqlite3_api_routines *api);
+
+static int exec(sqlite3 *db, const char *sql) {
+    return sqlite3_exec(db, sql, NULL, NULL, NULL);
+}
+
+static sqlite3_int64 now(void) { return (sqlite3_int64)time(NULL); }
+
+static int has_registry(sqlite3 *db) {
+    sqlite3_stmt *s = NULL;
+    int rc = sqlite3_prepare_v2(db,
+        "SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='_ttl_tables'", -1, &s, NULL);
+    if(rc==SQLITE_OK) rc=sqlite3_step(s);
+    sqlite3_finalize(s);
+    return rc==SQLITE_ROW ? 1 : rc==SQLITE_DONE ? 0 : -rc;
+}
+
+/* Only explicitly named, single-column INTEGER PRIMARY KEY tables. */
+static int table_pk(sqlite3 *db, const char *name, char **out) {
+    sqlite3_stmt *s = NULL;
+    int rc, count = 0;
+    *out = NULL;
+    if (!name || !*name || !sqlite3_strnicmp(name, "_ttl_", 5) ||
+        !sqlite3_strnicmp(name, "sqlite_", 7)) return SQLITE_MISUSE;
+    rc = sqlite3_prepare_v2(db,
+      "SELECT p.name,p.type,p.pk FROM pragma_table_info(?1,'main') p "
+      "WHERE EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name=?1 AND type='table' "
+      "AND upper(substr(ltrim(sql),1,20)) NOT LIKE 'CREATE VIRTUAL TABLE%')", -1, &s, NULL);
+    if (rc == SQLITE_OK) sqlite3_bind_text(s,1,name,-1,SQLITE_TRANSIENT);
+    while (rc == SQLITE_OK && (rc = sqlite3_step(s)) == SQLITE_ROW) {
+        if (sqlite3_column_int(s,2)) {
+            count++;
+            const char *type = (const char *)sqlite3_column_text(s,1);
+            if (count == 1 && type && !sqlite3_stricmp(type,"INTEGER"))
+                *out = sqlite3_mprintf("%s", sqlite3_column_text(s,0));
+        }
+        rc = SQLITE_OK;
+    }
+    sqlite3_finalize(s);
+    if (rc == SQLITE_DONE && count == 1 && *out) return SQLITE_OK;
+    sqlite3_free(*out); *out = NULL;
+    return rc == SQLITE_DONE ? SQLITE_MISMATCH : rc;
+}
+
+/* Triggers are the lifetime marker; dropping the table drops its markers.
+   A rename, missing trigger or changed primary key fails closed. */
+static int validate(sqlite3 *db, const char *table, const char *pk, const char *token) {
+    char *actual = NULL;
+    int rc = table_pk(db, table, &actual);
+    if (rc != SQLITE_OK) return rc;
+    if (strcmp(actual, pk)) rc = SQLITE_SCHEMA;
+    sqlite3_free(actual);
+    if (rc != SQLITE_OK) return rc;
+    sqlite3_stmt *s = NULL;
+    rc = sqlite3_prepare_v2(db,
+      "SELECT count(*) FROM main.sqlite_schema WHERE type='trigger' AND tbl_name=?1 "
+      "AND name IN (?2||'_i',?2||'_d',?2||'_u')", -1, &s, NULL);
+    if (rc == SQLITE_OK) {
+        sqlite3_bind_text(s,1,table,-1,SQLITE_TRANSIENT);
+        sqlite3_bind_text(s,2,token,-1,SQLITE_TRANSIENT);
+        rc = sqlite3_step(s);
+        rc = (rc == SQLITE_ROW && sqlite3_column_int(s,0)==3) ? SQLITE_OK : SQLITE_SCHEMA;
+    }
+    sqlite3_finalize(s);
+    return rc;
+}
+
+static int sweep(sqlite3 *db) {
+    int exists=has_registry(db);
+    if(exists<=0) return -exists;
+    /* Avoid taking the writer lock when no work is due. Recheck under the
+       write transaction so a concurrent renewal cannot race deletion. */
+    sqlite3_stmt *due = NULL;
+    int rc = sqlite3_prepare_v2(db,
+      "SELECT 1 FROM main._ttl_entries WHERE expires_at<=?1 LIMIT 1",-1,&due,NULL);
+    if(rc==SQLITE_OK){sqlite3_bind_int64(due,1,now());rc=sqlite3_step(due);}
+    sqlite3_finalize(due);
+    if(rc==SQLITE_DONE) return SQLITE_OK;
+    if(rc!=SQLITE_ROW) return rc;
+    rc = exec(db, "BEGIN IMMEDIATE");
+    if (rc != SQLITE_OK) return rc;
+    sqlite3_int64 cutoff = now();
+    for (int i=0; i<BATCH; i++) {
+        sqlite3_stmt *s = NULL;
+        rc = sqlite3_prepare_v2(db,
+          "SELECT e.table_name,e.row_id,t.pk,t.token FROM main._ttl_entries e "
+          "LEFT JOIN main._ttl_tables t ON t.name=e.table_name "
+          "WHERE expires_at<=?1 ORDER BY expires_at,table_name,row_id LIMIT 1", -1,&s,NULL);
+        if (rc == SQLITE_OK) { sqlite3_bind_int64(s,1,cutoff); rc=sqlite3_step(s); }
+        if (rc == SQLITE_DONE) { sqlite3_finalize(s); rc=SQLITE_OK; break; }
+        if (rc != SQLITE_ROW) { sqlite3_finalize(s); break; }
+        char *table=sqlite3_mprintf("%s",sqlite3_column_text(s,0));
+        sqlite3_int64 id=sqlite3_column_int64(s,1);
+        char *pk=sqlite3_column_type(s,2)==SQLITE_NULL ? NULL : sqlite3_mprintf("%s",sqlite3_column_text(s,2));
+        char *token=sqlite3_column_type(s,3)==SQLITE_NULL ? NULL : sqlite3_mprintf("%s",sqlite3_column_text(s,3));
+        sqlite3_finalize(s);
+        rc=table && pk && token ? validate(db,table,pk,token) : SQLITE_SCHEMA;
+        if (rc==SQLITE_OK) {
+            char *sql=sqlite3_mprintf("DELETE FROM main.\"%w\" WHERE \"%w\"=?1",table,pk);
+            rc=sql ? sqlite3_prepare_v2(db,sql,-1,&s,NULL) : SQLITE_NOMEM;
+            sqlite3_free(sql);
+            if (rc==SQLITE_OK) { sqlite3_bind_int64(s,1,id); rc=sqlite3_step(s); }
+            sqlite3_finalize(s);
+            if (rc==SQLITE_DONE) {
+                /* A BEFORE DELETE trigger can use RAISE(IGNORE). Don't
+                   silently clear the deadline if the target survives. */
+                sql=sqlite3_mprintf("SELECT 1 FROM main.\"%w\" WHERE \"%w\"=?1",table,pk);
+                rc=sql ? sqlite3_prepare_v2(db,sql,-1,&s,NULL) : SQLITE_NOMEM;
+                sqlite3_free(sql);
+                if(rc==SQLITE_OK){sqlite3_bind_int64(s,1,id);rc=sqlite3_step(s);}
+                sqlite3_finalize(s);
+                if(rc==SQLITE_ROW) rc=SQLITE_CONSTRAINT;
+            }
+            if (rc==SQLITE_DONE) {
+                rc=sqlite3_prepare_v2(db,
+                    "DELETE FROM main._ttl_entries WHERE table_name=?1 AND row_id=?2",-1,&s,NULL);
+                if (rc==SQLITE_OK) {
+                    sqlite3_bind_text(s,1,table,-1,SQLITE_TRANSIENT);
+                    sqlite3_bind_int64(s,2,id); rc=sqlite3_step(s);
+                }
+                sqlite3_finalize(s);
+                if (rc==SQLITE_DONE) rc=SQLITE_OK;
+            }
+        }
+        sqlite3_free(table); sqlite3_free(pk); sqlite3_free(token);
+        if (rc!=SQLITE_OK) break;
+    }
+    if (rc==SQLITE_OK) rc=exec(db,"COMMIT");
+    if (rc!=SQLITE_OK) exec(db,"ROLLBACK");
+    return rc;
+}
+
+static void *run_worker(void *arg) {
+    Worker *w=arg;
+    sqlite3 *db=NULL;
+    internal_connection=1;
+    int rc=sqlite3_open_v2(w->path,&db,SQLITE_OPEN_READWRITE|SQLITE_OPEN_FULLMUTEX,NULL);
+    if (rc==SQLITE_OK) {
+        sqlite3_busy_timeout(db,100);
+        rc=exec(db,"PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON");
+    }
+    pthread_mutex_lock(&w->lock);
+    while (!w->stop) {
+        pthread_mutex_unlock(&w->lock);
+        int result=rc==SQLITE_OK ? sweep(db) : rc;
+        pthread_mutex_lock(&w->lock);
+        w->last_rc=result;
+        if (result==SQLITE_OK) w->last_check=now();
+        if (w->stop) break;
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME,&ts);
+        ts.tv_nsec+=POLL_MS*1000000L;
+        if(ts.tv_nsec>=1000000000L) { ts.tv_sec++; ts.tv_nsec-=1000000000L; }
+        pthread_cond_timedwait(&w->wake,&w->lock,&ts);
+    }
+    pthread_mutex_unlock(&w->lock);
+    sqlite3_close(db);
+    return NULL;
+}
+
+static int start(Context *c) {
+    if(c->worker) return SQLITE_OK;
+    const char *path=sqlite3_db_filename(c->db,"main");
+    if(!path || !*path || sqlite3_db_readonly(c->db,"main")!=0 || !sqlite3_threadsafe())
+        return SQLITE_MISUSE;
+    pthread_mutex_lock(&registry_lock);
+    Worker *w=workers;
+    while(w && strcmp(w->path,path)) w=w->next;
+    if(w) { w->refs++; c->worker=w; pthread_mutex_unlock(&registry_lock); return SQLITE_OK; }
+    w=calloc(1,sizeof(*w));
+    if(!w) { pthread_mutex_unlock(&registry_lock); return SQLITE_NOMEM; }
+    w->path=sqlite3_mprintf("%s",path);
+    if(!w->path) { free(w); pthread_mutex_unlock(&registry_lock); return SQLITE_NOMEM; }
+    pthread_mutex_init(&w->lock,NULL);
+    pthread_cond_init(&w->wake,NULL);
+    w->refs=1;
+    if(pthread_create(&w->thread,NULL,run_worker,w)) {
+        pthread_cond_destroy(&w->wake); pthread_mutex_destroy(&w->lock);
+        sqlite3_free(w->path); free(w); pthread_mutex_unlock(&registry_lock); return SQLITE_ERROR;
+    }
+    w->next=workers; workers=w; c->worker=w;
+    pthread_mutex_unlock(&registry_lock);
+    return SQLITE_OK;
+}
+static void release(void *ptr) {
+    Context *c=ptr;
+    if(--c->refs) return;
+    pthread_mutex_lock(&registry_lock);
+    Worker *w=c->worker;
+    if(w && --w->refs==0) {
+        Worker **p=&workers;
+        while(*p!=w) p=&(*p)->next;
+        *p=w->next;
+        pthread_mutex_lock(&w->lock); w->stop=1;
+        pthread_cond_signal(&w->wake); pthread_mutex_unlock(&w->lock);
+        pthread_join(w->thread,NULL);
+        pthread_cond_destroy(&w->wake); pthread_mutex_destroy(&w->lock);
+        sqlite3_free(w->path); free(w);
+    }
+    pthread_mutex_unlock(&registry_lock);
+    free(c);
+}
+
+static void error(sqlite3_context *ctx,int rc,const char *msg) {
+    sqlite3_result_error(ctx,msg,-1);
+    sqlite3_result_error_code(ctx,rc);
+}
+
+static void enable(sqlite3_context *ctx,int argc,sqlite3_value **v) {
+    (void)argc;
+    Context *c=sqlite3_user_data(ctx);
+    sqlite3 *db=c->db;
+    const char *table=(const char *)sqlite3_value_text(v[0]);
+    char *pk=NULL;
+    int rc=table_pk(db,table,&pk);
+    if(rc!=SQLITE_OK) { error(ctx,rc,"TTL requires an ordinary table with a single INTEGER PRIMARY KEY"); return; }
+    rc=start(c);
+    if(rc!=SQLITE_OK) { sqlite3_free(pk); error(ctx,rc,"TTL requires a writable file database and worker thread"); return; }
+    rc=exec(db,"SAVEPOINT ttl_enable");
+    if(rc!=SQLITE_OK) { sqlite3_free(pk); error(ctx,rc,"could not start TTL registration"); return; }
+    rc=exec(db,SCHEMA);
+    sqlite3_stmt *s=NULL;
+    if(rc==SQLITE_OK) rc=sqlite3_prepare_v2(db,
+        "SELECT pk,token FROM main._ttl_tables WHERE name=?1",-1,&s,NULL);
+    if(rc==SQLITE_OK) { sqlite3_bind_text(s,1,table,-1,SQLITE_TRANSIENT); rc=sqlite3_step(s); }
+    if(rc==SQLITE_ROW) {
+        rc=validate(db,table,(const char *)sqlite3_column_text(s,0),(const char *)sqlite3_column_text(s,1));
+        sqlite3_finalize(s);
+    } else if(rc==SQLITE_DONE) {
+        sqlite3_finalize(s);
+        unsigned char rnd[16]; char token[38]="_ttl_";
+        sqlite3_randomness(16,rnd);
+        const char *hex="0123456789abcdef";
+        for(int i=0;i<16;i++){ token[5+i*2]=hex[rnd[i]>>4]; token[6+i*2]=hex[rnd[i]&15]; }
+        token[37]=0;
+        char *sql=sqlite3_mprintf(
+          "INSERT INTO main._ttl_tables VALUES(%Q,%Q,%Q);"
+          "CREATE TRIGGER main.\"%w_i\" AFTER INSERT ON \"%w\" BEGIN "
+          "DELETE FROM _ttl_entries WHERE table_name=%Q AND row_id=new.\"%w\"; END;"
+          "CREATE TRIGGER main.\"%w_d\" AFTER DELETE ON \"%w\" BEGIN "
+          "DELETE FROM _ttl_entries WHERE table_name=%Q AND row_id=old.\"%w\"; END;"
+          "CREATE TRIGGER main.\"%w_u\" AFTER UPDATE ON \"%w\" WHEN old.\"%w\" IS NOT new.\"%w\" BEGIN "
+          "DELETE FROM _ttl_entries WHERE table_name=%Q AND row_id IN(old.\"%w\",new.\"%w\"); END;",
+          table,pk,token,token,table,table,pk,token,table,table,pk,
+          token,table,pk,pk,table,pk,pk);
+        rc=sql ? exec(db,sql) : SQLITE_NOMEM;
+        sqlite3_free(sql);
+    } else sqlite3_finalize(s);
+    sqlite3_free(pk);
+    if(rc==SQLITE_OK) rc=exec(db,"RELEASE ttl_enable");
+    if(rc!=SQLITE_OK) {
+        exec(db,"ROLLBACK TO ttl_enable; RELEASE ttl_enable");
+        error(ctx,rc,"TTL registration failed"); return;
+    }
+    sqlite3_result_int(ctx,1);
+}
+
+static void set_ttl(sqlite3_context *ctx,int argc,sqlite3_value **v) {
+    Context *c=sqlite3_user_data(ctx); sqlite3 *db=c->db;
+    const char *table=(const char *)sqlite3_value_text(v[0]);
+    if(!table || sqlite3_value_type(v[1])!=SQLITE_INTEGER ||
+       (argc==3 && sqlite3_value_type(v[2])!=SQLITE_INTEGER)) {
+        error(ctx,SQLITE_MISMATCH,"expected table, integer key, and integer TTL"); return;
+    }
+    sqlite3_int64 id=sqlite3_value_int64(v[1]), t=now(), ttl=argc==3?sqlite3_value_int64(v[2]):0;
+    if(argc==3 && ((ttl>0 && t>INT64_MAX-ttl) || (ttl<0 && t<INT64_MIN-ttl))) {
+        error(ctx,SQLITE_RANGE,"TTL deadline overflow"); return;
+    }
+    sqlite3_stmt *s=NULL;
+    int rc=exec(db,"SAVEPOINT ttl_set");
+    if(rc!=SQLITE_OK){error(ctx,rc,"could not begin TTL update");return;}
+    rc=sqlite3_prepare_v2(db,"SELECT pk,token FROM main._ttl_tables WHERE name=?1",-1,&s,NULL);
+    if(rc==SQLITE_OK) { sqlite3_bind_text(s,1,table,-1,SQLITE_TRANSIENT); rc=sqlite3_step(s); }
+    char *pk=NULL;
+    if(rc==SQLITE_ROW) {
+        pk=sqlite3_mprintf("%s",sqlite3_column_text(s,0));
+        rc=pk ? validate(db,table,pk,(const char *)sqlite3_column_text(s,1)) : SQLITE_NOMEM;
+    } else if(rc==SQLITE_DONE) rc=SQLITE_NOTFOUND;
+    sqlite3_finalize(s);
+    s=NULL;
+    if(rc==SQLITE_OK && argc==3) {
+        char *sql=sqlite3_mprintf("SELECT 1 FROM main.\"%w\" WHERE \"%w\"=?1",table,pk);
+        rc=sql ? sqlite3_prepare_v2(db,sql,-1,&s,NULL) : SQLITE_NOMEM;
+        sqlite3_free(sql);
+        if(rc==SQLITE_OK){sqlite3_bind_int64(s,1,id);rc=sqlite3_step(s);}
+        rc=rc==SQLITE_ROW?SQLITE_OK:rc==SQLITE_DONE?SQLITE_NOTFOUND:rc;
+        sqlite3_finalize(s); s=NULL;
+    }
+    sqlite3_free(pk);
+    if(rc==SQLITE_OK) {
+        const char *sql=argc==3 ?
+          "INSERT INTO main._ttl_entries VALUES(?1,?2,?3,?4,?5) ON CONFLICT(table_name,row_id) DO UPDATE SET set_at=excluded.set_at,ttl_seconds=excluded.ttl_seconds,expires_at=excluded.expires_at" :
+          "DELETE FROM main._ttl_entries WHERE table_name=?1 AND row_id=?2";
+        rc=sqlite3_prepare_v2(db,sql,-1,&s,NULL);
+        if(rc==SQLITE_OK){
+            sqlite3_bind_text(s,1,table,-1,SQLITE_TRANSIENT); sqlite3_bind_int64(s,2,id);
+            if(argc==3){sqlite3_bind_int64(s,3,t);sqlite3_bind_int64(s,4,ttl);sqlite3_bind_int64(s,5,t+ttl);}
+            rc=sqlite3_step(s);
+        }
+        sqlite3_finalize(s);
+    }
+    if(rc==SQLITE_DONE) rc=exec(db,"RELEASE ttl_set");
+    if(rc==SQLITE_OK) sqlite3_result_int(ctx,1);
+    else {
+        exec(db,"ROLLBACK TO ttl_set; RELEASE ttl_set");
+        error(ctx,rc,"TTL set/clear failed: table must be registered and row must exist");
+    }
+}
+
+static void status(sqlite3_context *ctx,int argc,sqlite3_value **v) {
+    (void)argc;(void)v;
+    Context *c=sqlite3_user_data(ctx);
+    Worker *w=c->worker;
+    if(!w) {sqlite3_result_text(ctx,"not running",-1,SQLITE_STATIC);return;}
+    pthread_mutex_lock(&w->lock);
+    sqlite3_int64 last=w->last_check;
+    int last_rc=w->last_rc;
+    pthread_mutex_unlock(&w->lock);
+    sqlite3_stmt *stmt=NULL;
+    int rc=sqlite3_prepare_v2(c->db,"SELECT min(expires_at) FROM main._ttl_entries",-1,&stmt,NULL);
+    if(rc==SQLITE_OK) rc=sqlite3_step(stmt);
+    char *s=NULL;
+    if(rc==SQLITE_ROW) {
+        if(sqlite3_column_type(stmt,0)==SQLITE_NULL)
+            s=sqlite3_mprintf("worker=running last_check=%lld last_rc=%d next_expiry=none overdue_seconds=0",(long long)last,last_rc);
+        else {
+            sqlite3_int64 earliest=sqlite3_column_int64(stmt,0), t=now();
+            sqlite3_int64 overdue=earliest<t ? (earliest<0 && t>INT64_MAX+earliest ? INT64_MAX : t-earliest) : 0;
+            s=sqlite3_mprintf("worker=running last_check=%lld last_rc=%d next_expiry=%lld overdue_seconds=%lld",(long long)last,last_rc,(long long)earliest,(long long)overdue);
+        }
+    } else s=sqlite3_mprintf("worker=running last_check=%lld last_rc=%d metadata_rc=%d",(long long)last,last_rc,rc);
+    sqlite3_finalize(stmt);
+    if(s) sqlite3_result_text(ctx,s,-1,sqlite3_free);
+    else sqlite3_result_error_nomem(ctx);
+}
+
+static void auto_register(sqlite3_context *ctx,int argc,sqlite3_value **v) {
+    (void)argc;(void)v;
+    int rc=sqlite3_auto_extension((void(*)(void))initialize);
+    if(rc==SQLITE_OK) sqlite3_result_int(ctx,1);
+    else error(ctx,rc,"could not register TTL for future connections");
+}
+
+static int initialize(sqlite3 *db,char **err,const sqlite3_api_routines *api) {
+    if(internal_connection) return SQLITE_OK;
+    pthread_mutex_lock(&registry_lock);
+    if (sqlite3_api && sqlite3_api != api) {
+        pthread_mutex_unlock(&registry_lock);
+        return SQLITE_MISUSE;
+    }
+    if (!sqlite3_api) { SQLITE_EXTENSION_INIT2(api); }
+    pthread_mutex_unlock(&registry_lock);
+    (void)err;
+    Context *c=calloc(1,sizeof(*c)); if(!c) return SQLITE_NOMEM;
+    c->db=db;c->refs=1;
+    const struct {const char *name; int n; void (*fn)(sqlite3_context*,int,sqlite3_value**);} funcs[]={
+      {"ttl_enable",1,enable},{"ttl_set",3,set_ttl},{"ttl_clear",2,set_ttl},{"ttl_status",0,status},
+      {"ttl_auto_register",0,auto_register}
+    };
+    int rc=SQLITE_OK;
+    size_t registered=0;
+    for(size_t i=0;i<sizeof(funcs)/sizeof(funcs[0]);i++){
+        c->refs++;
+        rc=sqlite3_create_function_v2(db,funcs[i].name,funcs[i].n,SQLITE_UTF8|SQLITE_DIRECTONLY,c,funcs[i].fn,NULL,NULL,release);
+        if(rc!=SQLITE_OK) break;
+        registered++;
+    }
+    if(rc==SQLITE_OK) {
+        int exists=has_registry(db);
+        if(exists<0) rc=-exists;
+        else if(exists && sqlite3_db_readonly(db,"main")==0) rc=start(c);
+    }
+    if(rc!=SQLITE_OK) {
+        for(size_t i=0;i<registered;i++)
+            sqlite3_create_function_v2(db,funcs[i].name,funcs[i].n,SQLITE_UTF8,NULL,NULL,NULL,NULL,NULL);
+    }
+    release(c);
+    return rc;
+}
+
+/* Keep code resident because the application can opt into process-wide
+   auto-registration. Workers themselves still stop at last close. */
+#ifdef _WIN32
+__declspec(dllexport)
+#endif
+int sqlite3_sqlitettl_init(sqlite3 *db,char **err,const sqlite3_api_routines *api) {
+    int rc=initialize(db,err,api);
+    return rc==SQLITE_OK ? SQLITE_OK_LOAD_PERMANENTLY : rc;
+}

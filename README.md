@@ -6,7 +6,30 @@ SQLite is an excellent embedded database. I'd like to be able to take any existi
 
 The idea is to make expiration work more like auto-vacuum: configure it once and let maintenance happen automatically.
 
-**Status:** Design proposal. No implementation yet. All APIs below are provisional.
+**Status:** Working native C prototype. The demo and integration tests use Python's standard SQLite adapter; expiration itself is entirely native. The remaining design sections describe intended future behavior, not a promise that every proposed API exists.
+
+## Build and Run
+
+On Linux, install a C compiler, pthreads, and SQLite development headers:
+
+```sh
+make
+make demo
+make test
+```
+
+On macOS, the SDK SQLite header disables extension loading. Use upstream SQLite development headers (e.g. MacPorts or Homebrew) and a Python build that supports SQLite extensions. Tested on an Apple Silicon Mac with MacPorts headers and CPython 3.14 managed by uv:
+
+```sh
+make CPPFLAGS=-I/opt/local/include
+make demo test PYTHON='uv run --no-project --python 3.14 python'
+```
+
+Python is only a demo/test client; no Python runtime or package is needed by the extension. The demo demonstrates expiry while the application sleeps, shutdown on last close, and startup catch-up. The extension supports explicit per-connection loading and optional process-wide registration using `SELECT ttl_auto_register()`. Once registered, future connections automatically initialize the extension, and configured writable databases start maintenance on open.
+
+Implemented APIs: `ttl_enable(table)`, `ttl_set(table, integer_id, integer_seconds)`, `ttl_clear(table, integer_id)`, `ttl_status()` (worker state, last successful check, last SQLite result code, next expiry and overdue age), and `ttl_auto_register()`. The implementation polls every 100 ms and deletes at most 100 rows per transaction. Time is whole Unix seconds, so sub-second precision is not promised.
+
+Limitations: normal writable file databases, explicit single INTEGER PRIMARY KEY, pthreads, ordinary schemas without connection-specific custom functions or collations, and trusted application-managed databases. Do not edit internal TTL tables/triggers or change registered schemas without migration support. One failing expiration currently rolls back its batch and can delay later expirations; status reports the failure. Configurable polling, richer backlog metrics, fail-closed admission, robust database identity handling, and a standalone daemon remain future work.
 
 ## Example
 
@@ -136,7 +159,7 @@ SELECT ttl_config('poll_interval_ms', 1000);
 SELECT ttl_config('batch_size', 1000);
 SELECT ttl_config('max_lag_seconds', 60);
 SELECT ttl_config('on_stale', 'error');
-SELECT * FROM ttl_status;
+SELECT ttl_status();
 ```
 
 Possible policies:
@@ -169,10 +192,10 @@ Automatic maintenance must be safe under crash recovery, concurrent writes, rest
 
 ## First Version
 
-- [ ] Loadable C extension with persistent registration and expiration metadata.
-- [ ] TTL for a single named integer primary key on existing tables.
-- [ ] Transactional set, clear, and deletion metadata cleanup.
-- [ ] Indexed, bounded expiration batches with ordinary SQLite deletes.
+- [x] Loadable C extension with persistent registration and expiration metadata.
+- [x] TTL for a single named integer primary key on existing tables.
+- [x] Transactional set, clear, and deletion metadata cleanup.
+- [x] Indexed, bounded expiration batches with ordinary SQLite deletes.
 - [ ] Automatically start one background maintenance worker per database per process, and stop it when the last participating connection is destroyed. Test registration, recursion prevention, bounded shutdown and extension lifetime.
 - [ ] Startup catch-up, clean shutdown, contention handling and recovery.
 - [ ] Expose maintenance status, next expiry, backlog age and last error.
