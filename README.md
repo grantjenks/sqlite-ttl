@@ -13,17 +13,17 @@ The idea is to make expiration work more like auto-vacuum: configure it once and
 The intended Python experience is to install a package containing the native SQLite extension:
 
 ```sh
-pip install sqlite3-ttl
+pip install sqlite3ttl
 ```
 
 Then register the extension once in the Python process:
 
 ```python
 import sqlite3
-import sqlite3_ttl
+import sqlite3ttl
 import time
 
-sqlite3_ttl.install()
+sqlite3ttl.install()
 
 db = sqlite3.connect("example.db")
 db.execute("CREATE TABLE IF NOT EXISTS sessions (id INTEGER PRIMARY KEY, data TEXT)")
@@ -46,7 +46,7 @@ db.close()
 
 The Python code never runs a cleanup job. The native extension does that automatically, even while Python sleeps. There is no replacement SQLite adapter and no changes to ordinary SQL queries.
 
-**This package API is proposed, not yet published.** The native extension and the demonstration below already work. The name `sqlite3-ttl` is provisional.
+**This package API is proposed, not yet published.** The native extension and the demonstration below already work. The name `sqlite3ttl` is provisional.
 
 ## Working Python Demo
 
@@ -101,15 +101,15 @@ See [demo.py](demo.py) for the tested demonstration, which also verifies shutdow
 
 ## Python Packaging
 
-I'd like `sqlite3-ttl` to be primarily distributed as a Python package, while keeping the extension itself usable independently of Python.
+I'd like `sqlite3ttl` to be primarily distributed as a Python package, while keeping the extension itself usable independently of Python.
 
 The package should:
 
 - Ship precompiled native SQLite loadable extensions in platform-specific wheels, initially Linux and macOS.
 - Build the extension from C when installing from source.
 - Locate the bundled shared library using Python's package resources.
-- Offer `sqlite3_ttl.install()` to register the native extension once for all future connections opened by the standard `sqlite3` module. Internally, it can load the bundled library on a temporary bootstrap connection, invoke `ttl_auto_register()`, then close that connection.
-- Offer `sqlite3_ttl.load(connection)` for applications that want to enable TTL on an existing connection without process-wide registration.
+- Offer `sqlite3ttl.install()` to register the native extension once for all future connections opened by the standard `sqlite3` module. Internally, it can load the bundled library on a temporary bootstrap connection, invoke `ttl_auto_register()`, then close that connection.
+- Offer `sqlite3ttl.load(connection)` for applications that want to enable TTL on an existing connection without process-wide registration.
 - Keep loading explicit rather than silently modifying process-wide SQLite behavior on import. An import alone can expose the helpers; one call to `install()` opts in automatically for future connections.
 - Restore the previous extension-loading policy when possible (or explicitly document that loading is disabled afterward). Report a clear error if the installed adapter does not support native extension loading.
 
@@ -273,7 +273,7 @@ Automatic maintenance must be safe under crash recovery, concurrent writes, rest
 
 ## First Version
 
-- [ ] Package the native extension as `sqlite3-ttl` with a small Python installation/loading API and platform-specific wheels.
+- [ ] Package the native extension as `sqlite3ttl` with a small Python installation/loading API and platform-specific wheels.
 
 - [x] Loadable C extension with persistent registration and expiration metadata.
 - [x] TTL for a single named integer primary key on existing tables.
