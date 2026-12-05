@@ -1,0 +1,130 @@
+# Django Integration (Proposed)
+
+SQLite TTL is useful for Django models whose records are short-lived:
+sessions, cache entries, temporary uploads, tokens that are not relied on
+for authorization, and transient records. The database should do the work of
+deleting them rather than an additional Django management job.
+
+This interface is a design proposal, not part of the current release.
+
+## Installation
+
+Django should remain an optional dependency. Start by configuring an app:
+
+```python
+INSTALLED_APPS = [
+    # ...
+    'sqlite3ttl.django',
+]
+```
+
+Its AppConfig would register a receiver for Django's
+[`connection_created` signal](https://docs.djangoproject.com/en/stable/ref/signals/#connection-created).
+For SQLite connections it calls `sqlite3ttl.load(connection.connection)`.
+Other database backends are left alone. This avoids replacing the default
+database backend, globally patching Django, or opening connections during
+AppConfig.ready(). Each process configures its own connections after startup.
+
+## Models
+
+An ordinary model should be enough. TTL is separate from the model's schema:
+
+```python
+from django.db import models
+
+class Job(models.Model):
+    payload = models.TextField()
+```
+
+Register the table explicitly in a database migration, perhaps with a
+custom operation:
+
+```python
+from django.db import migrations
+from sqlite3ttl.django.migrations import EnableTTL
+
+class Migration(migrations.Migration):
+    dependencies = [('jobs', '0001_initial')]
+    operations = [EnableTTL('Job')]
+```
+
+The operation resolves the historical model's table and uses the migration's
+database alias. It should honor database routers and do nothing for
+non-SQLite backends only if explicitly documented. A reversible operation
+requires a native unregister API that does not exist yet.
+
+## Model Instances
+
+A function-based API is a good starting point and works without requiring
+a model base class or custom manager:
+
+```python
+from django.db import transaction
+from sqlite3ttl.django import set_ttl, clear_ttl
+
+with transaction.atomic():
+    job = Job.objects.create(payload='temporary')
+    set_ttl(job, 60)
+
+# Renew the expiration:
+set_ttl(job, 120)
+
+# Remove the expiration:
+clear_ttl(job)
+```
+
+A utility should use the saved instance's database alias (or an explicit
+`using=` argument), model table name, and primary-key preparation through
+the ORM. Reject unsaved instances. All SQL executes on the existing Django
+connection so the TTL follows the enclosing transaction. No `on_commit`
+callback is needed.
+
+A convenience manager or abstract model could be added later, for example
+`Job.objects.create_with_ttl(ttl=60, payload='temporary')`. But a model
+field for expiration would duplicate the native metadata and require schema
+changes. Keep that out of the first version.
+
+## What About UUIDs?
+
+Django's default SQLite AutoField and BigAutoField use integer keys.
+Django's SQLite UUIDField uses a textual `char(32)` declaration and the ORM
+prepares a UUID into its hex representation. CharField may use `varchar(N)`.
+
+The native extension currently accepts explicitly declared INTEGER, TEXT,
+or BLOB primary keys, not arbitrary declarations with text affinity.
+Before promising support for Django UUIDField and CharField, extend key
+registration to accept suitable SQLite affinities, validate their stored
+types, and test ORM key conversions. Composite primary keys are out of scope
+for the first version.
+
+## Deletion and Migrations
+
+Two differences from an ordinary Django model are important.
+
+First, native expiration executes SQL DELETE statements. It does not call
+`Model.delete()`, Django's `pre_delete` or `post_delete` signals, or Python
+deletion collectors. Django's ORM-level `on_delete` behaviors are not
+automatically database-level cascade policies. Related records can block
+expiration. The first version should support models without such
+dependencies or explicitly compatible database constraints. It must not
+silently bypass those constraints.
+
+Second, Django can rebuild SQLite tables during schema migrations.
+Rebuilding a registered table can invalidate its TTL identity and triggers.
+A safe integration needs native unregister or migration/rebind operations,
+preserving deadlines for surviving rows transactionally. Migration tests
+should cover table rebuilds, rollback, renaming, and database aliases.
+Until that works, reject unsupported changes rather than leaving stale
+metadata behind.
+
+## First Version
+
+- Add an optional Django AppConfig and connection receiver.
+- Support explicit registration and migration-safe unregister/rebind.
+- Add the instance-based `set_ttl` and `clear_ttl` functions.
+- Support common integer and UUID primary keys.
+- Test transaction rollback, multiple aliases, routing, table rebuilds,
+  deletion behavior and process lifecycle using a real Django application.
+
+Django should remain a thin integration layer. The native extension is still
+responsible for expiration and maintenance.

@@ -1,0 +1,70 @@
+# Development
+
+SQLite TTL is actively developed on GitHub. Please report bugs in the
+[Issue Tracker](https://github.com/grantjenks/sqlite-ttl/issues).
+
+## Build
+
+The native implementation is in `sqlite_ttl.c` and `ttl_platform.h`.
+Vendored SQLite headers expose the extension ABI; the library is not linked
+against another copy of SQLite.
+
+On Linux or macOS:
+
+```sh
+make CPPFLAGS=-Ivendor
+make demo
+make test
+```
+
+The demo and integration tests use Python's standard SQLite adapter. On
+macOS, choose an interpreter that supports extension loading. For example:
+
+```sh
+make CPPFLAGS=-Ivendor
+make demo test PYTHON='uv run --no-project --python 3.14 python'
+```
+
+On Windows, an MSVC C compiler is used by the Python package build.
+
+## Packaging
+
+Build a source distribution and a native wheel:
+
+```sh
+python -m pip install build
+python -m build
+```
+
+Install the wheel into a fresh environment and run:
+
+```sh
+python -I test_packaging.py
+python -I test_guard.py
+```
+
+The package uses a platform-specific `py3-none` wheel because the shared
+library is a SQLite extension, not a CPython extension. The Python module
+locates and loads the bundled native library.
+
+The test suite covers automatic idle expiration, startup catch-up, connection
+lifecycle, rollback and crash recovery, concurrent renewal, contention,
+key reuse, UUIDs, foreign-key behavior, maintenance status, and the guarded
+connection and standalone process.
+
+## Releases
+
+The release workflow builds one source archive and uses cibuildwheel to
+build and test Linux (manylinux and musllinux), macOS, and Windows wheels
+for x64 and ARM64. Unix tests cover CPython 3.9–3.14; Windows tests cover
+3.11–3.14. SQLite extension loading must be available in the test interpreter.
+
+The publication job runs only on explicit dispatch after build and test jobs
+pass. It uses the PyPI Trusted Publisher in the `pypi` GitHub environment,
+which is restricted to the main branch. Actions are pinned and the workflow
+is checked with actionlint and Zizmor. No long-lived PyPI token is required.
+
+## License
+
+SQLite TTL is licensed under Apache-2.0. The vendored SQLite headers retain
+their upstream public-domain notices.

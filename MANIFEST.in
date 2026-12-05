@@ -10,3 +10,5 @@ include test_packaging.py
 recursive-include vendor *.h *.md
 global-exclude *.dylib *.so *.dll
 include LICENSE
+
+recursive-include docs *.md
