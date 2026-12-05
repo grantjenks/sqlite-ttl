@@ -106,7 +106,27 @@ There is no server in SQLite. A loadable extension cannot run while the process 
 
 SQLite's full [auto-vacuum](https://sqlite.org/pragma.html#pragma_auto_vacuum) runs at commit. That is the experience I'd like, but SQLite's [commit hook](https://sqlite.org/c3ref/commit_hook.html) cannot execute changes on the connection that invoked it. The progress handler has similar restrictions.
 
-Hooks may signal a worker, but they are not a safe place to run cleanup SQL. A timer plus a background connection is a better starting point. A host-language wrapper could also perform opportunistic cleanup between transactions without a thread.
+### WAL-Hook Maintenance
+
+There is a particularly attractive option for WAL-mode databases: [sqlite3_wal_hook()](https://sqlite.org/c3ref/wal_hook.html) runs after a write commits and releases its write lock. Unlike the commit hook, this callback permits database reads and writes.
+
+Support a bounded, synchronous sweep after application commits, without requiring a background thread. A proposed mode setting:
+
+```sql
+SELECT ttl_config('maintenance', 'wal');
+-- Alternatives: 'timer', 'hybrid', 'manual'.
+```
+
+- **WAL:** Sweep after write commits, subject to a minimum interval and batch/time budget.
+- **Timer:** Use a separate worker, including when the application is idle.
+- **Hybrid:** Sweep opportunistically after commits and use a timer to handle idle periods.
+- **Manual:** Run only when explicitly requested.
+
+Guard against recursive cleanup callbacks. Preserve automatic checkpoint behavior: SQLite's WAL hook and auto-checkpoint use the same callback slot, so they cannot be installed independently. Require explicit ownership of that hook, support cooperation with another host-owned hook, and do not silently replace an application's callback. Record cleanup failures separately from the already-committed application transaction.
+
+WAL-only maintenance does not run on read-only workload or while idle, and is connection-local. Non-WAL databases need another mode. A wrapper could also perform opportunistic cleanup between transactions without a worker thread.
+
+SQLite also provides [autovacuum_pages](https://sqlite.org/c3ref/autovacuum_pages.html), but it controls page reclamation rather than offering a general SQL maintenance callback. A virtual table's [xSync](https://sqlite.org/vtab.html) is a possible pre-commit mechanism for transactions that write that virtual table, not a general hook for ordinary tables.
 
 ## Fail-Safe Maintenance
 
@@ -170,7 +190,8 @@ Automatic maintenance must be safe under crash recovery, concurrent writes, rest
 - [ ] TTL for a single named integer primary key on existing tables.
 - [ ] Transactional set, clear, and deletion metadata cleanup.
 - [ ] Indexed, bounded expiration batches with ordinary SQLite deletes.
-- [ ] Automatically started background maintenance for supported file databases.
+- [ ] WAL-hook maintenance with bounded sweeps, recursion protection, and checkpoint coordination.
+- [ ] Automatically started background maintenance for supported file databases, with optional hybrid mode.
 - [ ] Startup catch-up, clean shutdown, contention handling and recovery.
 - [ ] Expose maintenance status, next expiry, backlog age and last error.
 - [ ] Test crash/rollback, concurrent renewal, replacement and key reuse, schema changes, constraints, and worker failure.
