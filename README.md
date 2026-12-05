@@ -8,6 +8,113 @@ The idea is to make expiration work more like auto-vacuum: configure it once and
 
 **Status:** Working native C prototype. The demo and integration tests use Python's standard SQLite adapter; expiration itself is entirely native. The remaining design sections describe intended future behavior, not a promise that every proposed API exists.
 
+## Quickstart
+
+The intended Python experience is to install a package containing the native SQLite extension:
+
+```sh
+pip install sqlite3-ttl
+```
+
+Then register the extension once in the Python process:
+
+```python
+import sqlite3
+import sqlite3_ttl
+import time
+
+sqlite3_ttl.install()
+
+db = sqlite3.connect("example.db")
+db.execute("CREATE TABLE IF NOT EXISTS sessions (id INTEGER PRIMARY KEY, data TEXT)")
+db.execute("SELECT ttl_enable('sessions')")
+
+with db:
+    db.execute("INSERT OR REPLACE INTO sessions (id, data) VALUES (42, 'temporary')")
+    db.execute("SELECT ttl_set('sessions', 42, 2)")
+
+print(db.execute("SELECT * FROM sessions").fetchall())
+# [(42, 'temporary')]
+
+time.sleep(3)
+
+print(db.execute("SELECT * FROM sessions").fetchall())
+# []
+
+db.close()
+```
+
+The Python code never runs a cleanup job. The native extension does that automatically, even while Python sleeps. There is no replacement SQLite adapter and no changes to ordinary SQL queries.
+
+**This package API is proposed, not yet published.** The native extension and the demonstration below already work. The name `sqlite3-ttl` is provisional.
+
+## Working Python Demo
+
+Until packaging is implemented, build the shared library and load it using Python's standard SQLite adapter. This is the same behavior with the installation steps exposed:
+
+```python
+import sqlite3
+import tempfile
+import time
+from pathlib import Path
+
+extension = Path("sqlite-ttl.dylib").resolve()  # .so on Linux
+
+with tempfile.TemporaryDirectory() as tmp:
+    path = Path(tmp) / "example.db"
+    db = sqlite3.connect(path)
+
+    db.enable_load_extension(True)
+    try:
+        db.load_extension(str(extension))
+    finally:
+        db.enable_load_extension(False)
+
+    db.execute("SELECT ttl_auto_register()")
+    db.execute("CREATE TABLE sessions (id INTEGER PRIMARY KEY, data TEXT)")
+    db.execute("SELECT ttl_enable('sessions')")
+
+    with db:
+        db.executemany(
+            "INSERT INTO sessions VALUES (?, ?)",
+            [(1, "temporary"), (2, "permanent")],
+        )
+        db.execute("SELECT ttl_set('sessions', 1, 2)")
+
+    print(db.execute("SELECT * FROM sessions").fetchall())
+    # [(1, 'temporary'), (2, 'permanent')]
+
+    time.sleep(3)
+
+    print(db.execute("SELECT * FROM sessions").fetchall())
+    # [(2, 'permanent')]
+
+    db.close()
+
+    # Registered automatically: no need to load the extension again.
+    db = sqlite3.connect(path)
+    print(db.execute("SELECT ttl_status()").fetchone())
+    db.close()
+```
+
+See [demo.py](demo.py) for the tested demonstration, which also verifies shutdown on the last connection close and automatic catch-up on reopening.
+
+## Python Packaging
+
+I'd like `sqlite3-ttl` to be primarily distributed as a Python package, while keeping the extension itself usable independently of Python.
+
+The package should:
+
+- Ship precompiled native SQLite loadable extensions in platform-specific wheels, initially Linux and macOS.
+- Build the extension from C when installing from source.
+- Locate the bundled shared library using Python's package resources.
+- Offer `sqlite3_ttl.install()` to register the native extension once for all future connections opened by the standard `sqlite3` module. Internally, it can load the bundled library on a temporary bootstrap connection, invoke `ttl_auto_register()`, then close that connection.
+- Offer `sqlite3_ttl.load(connection)` for applications that want to enable TTL on an existing connection without process-wide registration.
+- Keep loading explicit rather than silently modifying process-wide SQLite behavior on import. An import alone can expose the helpers; one call to `install()` opts in automatically for future connections.
+- Restore the previous extension-loading policy when possible (or explicitly document that loading is disabled afterward). Report a clear error if the installed adapter does not support native extension loading.
+
+No Python thread, Python callbacks, monkey-patching, or custom connection wrapper should be necessary for ordinary maintenance. The Python package is a small distribution and initialization layer, not the implementation. The native extension should use SQLite's extension API rather than linking a second copy of SQLite into the application.
+
 ## Build and Run
 
 On Linux, install a C compiler, pthreads, and SQLite development headers:
@@ -18,42 +125,16 @@ make demo
 make test
 ```
 
-On macOS, the SDK SQLite header disables extension loading. Use upstream SQLite development headers (e.g. MacPorts or Homebrew) and a Python build that supports SQLite extensions. Tested on an Apple Silicon Mac with MacPorts headers and CPython 3.14 managed by uv:
+On macOS, the SDK SQLite header disables extension loading. Use upstream SQLite development headers and a Python build that supports SQLite extensions. Tested on Apple Silicon with MacPorts headers and CPython 3.14 managed by uv:
 
 ```sh
 make CPPFLAGS=-I/opt/local/include
 make demo test PYTHON='uv run --no-project --python 3.14 python'
 ```
 
-Python is only a demo/test client; no Python runtime or package is needed by the extension. The demo demonstrates expiry while the application sleeps, shutdown on last close, and startup catch-up. The extension supports explicit per-connection loading and optional process-wide registration using `SELECT ttl_auto_register()`. Once registered, future connections automatically initialize the extension, and configured writable databases start maintenance on open.
+The native prototype polls every 100 ms and deletes at most 100 rows per transaction. Time is whole Unix seconds. Implemented SQL APIs: `ttl_enable(table)`, `ttl_set(table, integer_id, integer_seconds)`, `ttl_clear(table, integer_id)`, `ttl_status()`, and `ttl_auto_register()`.
 
-Implemented APIs: `ttl_enable(table)`, `ttl_set(table, integer_id, integer_seconds)`, `ttl_clear(table, integer_id)`, `ttl_status()` (worker state, last successful check, last SQLite result code, next expiry and overdue age), and `ttl_auto_register()`. The implementation polls every 100 ms and deletes at most 100 rows per transaction. Time is whole Unix seconds, so sub-second precision is not promised.
-
-Limitations: normal writable file databases, explicit single INTEGER PRIMARY KEY, pthreads, ordinary schemas without connection-specific custom functions or collations, and trusted application-managed databases. Do not edit internal TTL tables/triggers or change registered schemas without migration support. One failing expiration currently rolls back its batch and can delay later expirations; status reports the failure. Configurable polling, richer backlog metrics, fail-closed admission, robust database identity handling, and a standalone daemon remain future work.
-
-## Example
-
-```sql
-.load ./sqlite-ttl
-
-CREATE TABLE sessions (
-    id INTEGER PRIMARY KEY,
-    data BLOB
-);
-
-SELECT ttl_enable('sessions');
-
-BEGIN;
-INSERT INTO sessions VALUES (42, 'session data');
-SELECT ttl_set('sessions', 42, 3600);
-COMMIT;
-
-SELECT * FROM sessions WHERE id = 42;
-```
-
-The row becomes eligible for deletion after an hour. A maintenance worker deletes it automatically. Ordinary queries don't need an expiration predicate.
-
-This is a soft TTL system. The row may remain visible for a short time after its expiration. The goal is to make that delay small, measurable, and configurable, not to implement instantaneous logical expiration.
+This is soft TTL: an expired row remains visible until maintenance deletes it. The prototype supports ordinary writable file databases, a single explicit INTEGER PRIMARY KEY, pthreads, schemas without connection-specific custom functions or collations, and trusted application-managed databases. Configurable maintenance, fail-closed query admission, and distribution wheels are future work.
 
 ## Why Not Virtual Tables?
 
@@ -191,6 +272,8 @@ Table registration should persist a stable identity and validate the schema. A d
 Automatic maintenance must be safe under crash recovery, concurrent writes, restore from backup, clock changes, expired-row renewal, and disk-full or read-only errors. Physical deletion is separate from reclaiming file space; SQLite's normal vacuum options continue to work.
 
 ## First Version
+
+- [ ] Package the native extension as `sqlite3-ttl` with a small Python installation/loading API and platform-specific wheels.
 
 - [x] Loadable C extension with persistent registration and expiration metadata.
 - [x] TTL for a single named integer primary key on existing tables.
