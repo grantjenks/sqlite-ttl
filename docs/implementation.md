@@ -95,6 +95,52 @@ callbacks.
 - [WAL hook](https://sqlite.org/c3ref/wal_hook.html)
 - [Auto-vacuum](https://sqlite.org/pragma.html#pragma_auto_vacuum)
 
+## Expiration Audit Log (Proposed)
+
+Auditing is optional and disabled by default. Enable it per database:
+
+```sql
+SELECT ttl_config('audit', 1);
+SELECT ttl_config('audit_retention_seconds', 604800);
+SELECT * FROM _ttl_audit ORDER BY id;
+```
+
+The proposed audit table is:
+
+```sql
+CREATE TABLE _ttl_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    table_name TEXT NOT NULL,
+    row_id BLOB NOT NULL,
+    expires_at INTEGER NOT NULL,
+    deleted_at INTEGER NOT NULL
+);
+CREATE INDEX _ttl_audit_retention ON _ttl_audit (deleted_at);
+```
+
+Record only rows actually deleted directly by TTL maintenance, not manual
+deletes, missing rows, or indirectly cascaded rows. Preserve the stored
+primary-key type. Insert the audit record in the same transaction as the
+deletion; if either fails, roll back both. The log contains no row payload.
+
+The event ID increases across committed events, including after retention
+cleanup. Consumers can poll with `WHERE id > ? ORDER BY id` and persist
+their own cursor. This is an audit trail and a lightweight transactional
+outbox, not a guaranteed delivery mechanism. A slow consumer can miss
+events after retention expires.
+
+The native worker also deletes audit records older than
+`audit_retention_seconds` in bounded batches, even when no application
+rows are due. A value of zero means retain indefinitely; the proposed
+default is seven days (604800 seconds). Disabling auditing stops new
+events but does not clear the existing log or stop retention. Applications
+may explicitly delete audit records if they no longer need them. The audit
+table is not itself TTL-registered, so cleanup does not generate events.
+
+No Python worker, Django signal, or callback is required. Audit information
+is subject to the same database access controls as other tables; retention
+is not a guarantee of physical erasure.
+
 ## Row Identity
 
 An expiration belongs to a particular lifetime of a row, not just its
