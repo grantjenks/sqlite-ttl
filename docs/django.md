@@ -111,19 +111,32 @@ silently bypass those constraints.
 
 Second, Django can rebuild SQLite tables during schema migrations.
 Rebuilding a registered table can invalidate its TTL identity and triggers.
-A safe integration needs native unregister or migration/rebind operations,
-preserving deadlines for surviving rows transactionally. Migration tests
-should cover table rebuilds, rollback, renaming, and database aliases.
-Until that works, reject unsupported changes rather than leaving stale
-metadata behind.
+Keep the standard Django SQLite backend. A custom schema editor that
+overrides Django's private table-rebuild methods is possible but difficult
+to maintain across releases. Do not automatically repair or re-register a
+table just because its name matches an old registration: a migration and
+a drop/recreate may look the same to the native extension.
+
+Instead, document the schema changes that invalidate registration. Add a
+read-only native validation function that checks all registered tables,
+even those without overdue rows, and a Django database system check that
+reports invalid registrations. Explicit repair or rebind can be considered
+separately; it must never infer that an old expiration belongs to an
+unrelated replacement table. The worker must continue to reject invalid
+registrations rather than silently deleting rows.
+
+A migration check or test that detects broken registration is preferable
+to promising automatic preservation of deadlines across arbitrary schema
+changes. An application must choose how to handle expiry metadata when
+it changes registered tables.
 
 ## First Version
 
 - [x] Add an optional Django AppConfig and connection receiver.
-- [ ] Support explicit registration and migration-safe unregister/rebind.
+- [ ] Document migration limitations and add native validation and a Django system check; no automatic repair.
 - [ ] Add the instance-based `set_ttl` and `clear_ttl` functions.
 - [x] Support common integer and UUID primary keys.
-- [ ] Test transaction rollback, multiple aliases, routing, table rebuilds,
+- [ ] Test transaction rollback, multiple aliases, routing, invalidated registration after table rebuilds,
   deletion behavior and process lifecycle using a real Django application.
 
 Django should remain a thin integration layer. The native extension is still
