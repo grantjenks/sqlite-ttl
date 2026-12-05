@@ -16,6 +16,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  django:
+    uses: $/.github/workflows/django.yml
+    permissions:
+      contents: read
+
   sdist:
     name: Build and validate the source distribution
     if: github.repository == 'grantjenks/sqlite-ttl' && github.ref == 'refs/heads/main'
@@ -144,7 +149,7 @@ jobs:
   publish:
     name: Publish distributions via PyPI Trusted Publishing
     if: inputs.publish && github.repository == 'grantjenks/sqlite-ttl' && github.ref == 'refs/heads/main'
-    needs: [sdist, wheels]
+    needs: [sdist, wheels, django]
     runs-on: ubuntu-24.04
     environment:
       name: pypi

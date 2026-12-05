@@ -52,6 +52,18 @@ lifecycle, rollback and crash recovery, concurrent renewal, contention,
 key reuse, UUIDs, foreign-key behavior, maintenance status, and the guarded
 connection and standalone process.
 
+## Django Integration Tests
+
+The Django matrix runs the latest patch release of each supported LTS
+series and the latest official stable release on Linux, macOS, and Windows.
+As of December 2026, the LTS series is 5.2; 4.2 is no longer maintained.
+The latest stable series is currently 6.1. See
+[Django's supported releases](https://www.djangoproject.com/download/#supported-versions)
+when updating the matrix.
+
+The matrix runs against the installed package using an SQLite-enabled
+Python interpreter and is required before publication.
+
 ## Releases
 
 The release workflow builds one source archive and uses cibuildwheel to

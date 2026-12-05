@@ -12,6 +12,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  django:
+    uses: $/.github/workflows/django.yml
+    permissions:
+      contents: read
+
   build:
     name: Test native code and wheel on ${{ matrix.os }}
     strategy:
