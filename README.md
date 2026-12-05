@@ -109,7 +109,7 @@ The expiry index should let us find the next expired row without scanning the wh
 - What should uniqueness mean when one of the conflicting rows is expired?
 - How do we handle compound primary keys and WITHOUT ROWID tables?
 - How do foreign keys work when a referenced row becomes logically invisible?
-- Should an expired row be immediately reusable in an upsert?
+- SQLite does not currently support [UPSERT syntax on virtual tables](https://sqlite.org/lang_upsert.html). Can we support the desired key-reuse behavior with ordinary INSERT and INSERT OR REPLACE?
 - Can a caller explicitly query expired rows for diagnostics without bypassing normal behavior accidentally?
 - Can we support expiration resolution finer than seconds?
 - How should schema changes, backup, restore and table renaming work?
@@ -130,6 +130,13 @@ I'd like to start small:
 - [ ] Benchmark lookup, scan and write performance relative to a regular SQLite table.
 
 The primary test is that application code can forget about TTL entirely when querying a TTL table. The storage should continue to behave like SQLite.
+
+## Related Work
+
+I haven't found an existing general-purpose SQLite extension that provides automatic, per-row expiration for arbitrary relational queries. There are a couple of close relatives worth looking at:
+
+- [sqlite3-partitioner](https://github.com/nuuskamummu/Sqlite3_partitioner) implements virtual tables backed by ordinary SQLite tables partitioned by time, with configurable retention and explicit cleanup. The unit of retention is the partition, rather than the individual row. Its use of shadow tables and constraint pushdown is especially relevant.
+- [DiskCache](https://grantjenks.com/docs/diskcache/tutorial.html) provides per-key TTL on top of SQLite, but through a Python cache API rather than arbitrary SQL queries. This project would move that filtering behavior to the SQL table interface.
 
 ## References
 
