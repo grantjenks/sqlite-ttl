@@ -99,13 +99,27 @@ aliases. Composite primary keys remain out of scope.
 
 ## Deletion Semantics
 
-Native expiration executes SQL DELETE statements. It does not call
-`Model.delete()`, Django's `pre_delete` or `post_delete` signals, or Python
-deletion collectors. Django's ORM-level `on_delete` behaviors are not
-automatically database-level cascade policies. Related records can block
-expiration. The first version should support models without such
-dependencies or explicitly compatible database constraints. It must not
-silently bypass those constraints.
+Expiration is a native SQLite DELETE, not a Django ORM operation. The
+worker enables foreign-key enforcement and executes ordinary SQL triggers.
+It does not call Model.delete(), Django's deletion collector, or
+pre_delete/post_delete signals.
+
+Use TTL on tables with no incoming foreign-key dependencies, or where
+the actual database constraints provide the desired deletion behavior.
+Django's Python-level CASCADE, SET_NULL, PROTECT, and RESTRICT are not
+equivalent to database-level actions. Django 6.1's DB_CASCADE and
+DB_SET_NULL can work where the corresponding database constraints exist.
+A blocked deletion is an error reported through maintenance status;
+the worker must not disable foreign-key enforcement to make it succeed.
+
+The Django integration should warn about incoming relations that rely
+on ORM deletion behavior. This is a diagnostic, not a guarantee that
+the model has no Python-side deletion logic. Application authors are
+responsible for choosing suitable tables.
+
+An optional native expiration audit log may provide a record of completed
+deletions in the future. It should be independent of Django and must not
+be presented as a substitute for ORM deletion signals.
 
 ## Migration Compatibility
 
@@ -167,6 +181,8 @@ acceptance.
 - [x] Add an optional Django AppConfig and connection receiver.
 - [ ] Record per-table schema fingerprints; implement validation, explicit schema acceptance and a Django system check.
 - [ ] Document schema changes that invalidate registration and the supported manual repair path; no automatic repair.
+- [x] Decide deletion semantics: native SQL with database constraints; no ORM cascades or signals.
+- [ ] Add diagnostics and tests for incompatible incoming relations and native deletion behavior.
 - [ ] Add the instance-based `set_ttl` and `clear_ttl` functions.
 - [x] Support common integer and UUID primary keys.
 - [ ] Test transaction rollback, multiple aliases, routing, invalidated registration after table rebuilds,
