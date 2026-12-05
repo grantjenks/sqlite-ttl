@@ -13,7 +13,7 @@ The idea is to make expiration work more like auto-vacuum: configure it once and
 Install the beta package containing the native SQLite extension:
 
 ```sh
-pip install --pre sqlite3ttl
+pip install sqlite3ttl
 ```
 
 Then register the extension once in the Python process:
@@ -46,7 +46,7 @@ db.close()
 
 The Python code never runs a cleanup job. The native extension does that automatically, even while Python sleeps. There is no replacement SQLite adapter and no changes to ordinary SQL queries.
 
-This release is a beta (PEP 440 version `0.2.0b0`). If the PyPI upload is still pending, download a wheel or source distribution from the [GitHub release](https://github.com/grantjenks/sqlite-ttl/releases).
+This is an early beta-quality release distributed as the normal package version `0.2.0`. If the PyPI upload is still pending, download a wheel or source distribution from the [GitHub release](https://github.com/grantjenks/sqlite-ttl/releases).
 
 ## UUID Primary Keys
 

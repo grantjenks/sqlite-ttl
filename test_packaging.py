@@ -17,7 +17,7 @@ import sqlite3ttl
 
 class PackageTest(unittest.TestCase):
     def test_install_and_load(self):
-        self.assertEqual(sqlite3ttl.__version__, "0.2.0b0")
+        self.assertEqual(sqlite3ttl.__version__, "0.2.0")
         with closing(sqlite3.connect(":memory:")) as unregistered:
             with self.assertRaisesRegex(sqlite3.OperationalError, "no such function"):
                 unregistered.execute("SELECT ttl_status()")
