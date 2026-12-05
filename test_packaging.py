@@ -17,7 +17,7 @@ import sqlite3ttl
 
 class PackageTest(unittest.TestCase):
     def test_install_and_load(self):
-        self.assertEqual(sqlite3ttl.__version__, "0.2.0")
+        self.assertEqual(sqlite3ttl.__version__, "0.3.0")
         with closing(sqlite3.connect(":memory:")) as unregistered:
             with self.assertRaisesRegex(sqlite3.OperationalError, "no such function"):
                 unregistered.execute("SELECT ttl_status()")
@@ -31,13 +31,20 @@ class PackageTest(unittest.TestCase):
             try:
                 db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
                 db.execute("SELECT ttl_enable('t')")
+                self.assertEqual(db.execute("SELECT ttl_validate()").fetchone()[0], "[]")
+                db.execute("SELECT ttl_config('audit',1)")
+                db.execute("SELECT ttl_config('audit_retention_seconds',0)")
+                db.execute("ALTER TABLE t ADD COLUMN value TEXT")
+                self.assertIn('"warning"', db.execute("SELECT ttl_validate()").fetchone()[0])
+                db.execute("SELECT ttl_accept_schema('t')")
                 with db:
-                    db.execute("INSERT INTO t VALUES (1)")
+                    db.execute("INSERT INTO t(id) VALUES (1)")
                     db.execute("SELECT ttl_set('t', 1, 1)")
                 end = time.monotonic() + 4
                 while db.execute("SELECT COUNT(*) FROM t").fetchone()[0]:
                     self.assertLess(time.monotonic(), end)
                     time.sleep(0.05)
+                self.assertEqual(db.execute("SELECT table_name,row_id FROM _ttl_audit").fetchall(), [('t',1)])
             finally:
                 db.close()
 

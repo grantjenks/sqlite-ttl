@@ -15,12 +15,14 @@ maintenance deletes it.
 
 ## Metadata
 
-The extension uses three ordinary tables:
+The extension uses ordinary tables:
 
 - `_ttl_tables` registers table names, primary-key column names, and a
   random table identity token.
 - `_ttl_entries` records row deadlines.
 - `_ttl_config` stores database-level configuration.
+- `_ttl_schema` stores accepted schema definitions and trigger identities.
+- `_ttl_audit` optionally records committed TTL deletions.
 
 The expiration table is defined as follows (shown without schema qualifiers):
 
@@ -95,7 +97,7 @@ callbacks.
 - [WAL hook](https://sqlite.org/c3ref/wal_hook.html)
 - [Auto-vacuum](https://sqlite.org/pragma.html#pragma_auto_vacuum)
 
-## Expiration Audit Log (Proposed)
+## Expiration Audit Log
 
 Auditing is optional and disabled by default. Enable it per database:
 
@@ -105,7 +107,7 @@ SELECT ttl_config('audit_retention_seconds', 604800);
 SELECT * FROM _ttl_audit ORDER BY id;
 ```
 
-The proposed audit table is:
+The audit table is:
 
 ```sql
 CREATE TABLE _ttl_audit (
@@ -131,7 +133,7 @@ events after retention expires.
 
 The native worker also deletes audit records older than
 `audit_retention_seconds` in bounded batches, even when no application
-rows are due. A value of zero means retain indefinitely; the proposed
+rows are due. A value of zero means retain indefinitely; the
 default is seven days (604800 seconds). Disabling auditing stops new
 events but does not clear the existing log or stop retention. Applications
 may explicitly delete audit records if they no longer need them. The audit
@@ -150,8 +152,12 @@ against reuse after SQLite REPLACE operations.
 
 The worker validates the table's registration and trigger markers before
 deleting. Dropping and recreating a table invalidates its registration rather
-than letting old deadlines delete rows from a new table. Schema rebuilds and
-renames require explicit migration support, which is not yet implemented.
+than letting old deadlines delete rows from a new table. Schema changes with intact primary-key and trigger definitions produce a
+warning until explicitly accepted with `ttl_accept_schema(table)`. Other
+identity changes are errors. This does not repair a rebuild or rename.
+Existing pre-0.3 registrations lack a schema snapshot; validation warns
+until the developer reviews and accepts the current definition. Their
+existing marker-based validation and expiration behavior are preserved.
 
 ## Maintenance Health
 

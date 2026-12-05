@@ -5,13 +5,12 @@ sessions, cache entries, temporary uploads, tokens that are not relied on
 for authorization, and transient records. The database should do the work of
 deleting them rather than an additional Django management job.
 
-The development branch implements automatic connection loading and support
-for SQLite text-affinity primary keys. These changes are not published yet.
-The model helper and migration interfaces below remain proposals.
+Install the optional Django dependency with `pip install sqlite3ttl[django]`.
+Django 5.2 LTS and the latest stable Django release are tested.
 
 ## Installation
 
-Django should remain an optional dependency. Start by configuring an app:
+Start by configuring an app:
 
 ```python
 INSTALLED_APPS = [
@@ -38,8 +37,7 @@ class Job(models.Model):
     payload = models.TextField()
 ```
 
-Register the table explicitly in a database migration, perhaps with a
-custom operation:
+Register the table explicitly in a database migration:
 
 ```python
 from django.db import migrations
@@ -51,14 +49,13 @@ class Migration(migrations.Migration):
 ```
 
 The operation resolves the historical model's table and uses the migration's
-database alias. It should honor database routers and do nothing for
-non-SQLite backends only if explicitly documented. A reversible operation
-requires a native unregister API that does not exist yet.
+database alias. It honors database routers and is a no-op for non-SQLite
+backends. The operation is irreversible: there is no native unregister API.
+Keep it in a separate migration from unrelated schema changes.
 
 ## Model Instances
 
-A function-based API is a good starting point and works without requiring
-a model base class or custom manager:
+Use the function-based API without a model base class or custom manager:
 
 ```python
 from django.db import transaction
@@ -75,9 +72,9 @@ set_ttl(job, 120)
 clear_ttl(job)
 ```
 
-A utility should use the saved instance's database alias (or an explicit
+The functions use the saved instance's database alias (or an explicit
 `using=` argument), model table name, and primary-key preparation through
-the ORM. Reject unsaved instances. All SQL executes on the existing Django
+the ORM. Unsaved instances and composite primary keys are rejected. All SQL executes on the existing Django
 connection so the TTL follows the enclosing transaction. No `on_commit`
 callback is needed.
 
@@ -92,7 +89,7 @@ Django's default SQLite AutoField and BigAutoField use integer keys.
 Django's SQLite UUIDField uses a textual `char(32)` declaration and the ORM
 prepares a UUID into its hex representation. CharField may use `varchar(N)`.
 
-The development branch now accepts TEXT-affinity declarations such as
+TTL accepts TEXT-affinity declarations such as
 CHAR(32), VARCHAR(100), and CLOB in addition to INTEGER and BLOB. Tests
 exercise real Django UUIDField and CharField models across two database
 aliases. Composite primary keys remain out of scope.
@@ -112,13 +109,13 @@ DB_SET_NULL can work where the corresponding database constraints exist.
 A blocked deletion is an error reported through maintenance status;
 the worker must not disable foreign-key enforcement to make it succeed.
 
-The Django integration should warn about incoming relations that rely
+The Django database check warns about incoming relations that rely
 on ORM deletion behavior. This is a diagnostic, not a guarantee that
 the model has no Python-side deletion logic. Application authors are
 responsible for choosing suitable tables.
 
-An optional native expiration audit log may provide a record of completed
-deletions in the future. It should be independent of Django and must not
+An optional [native expiration audit log](implementation.md#expiration-audit-log)
+provides a record of completed deletions. It should be independent of Django and must not
 be presented as a substitute for ORM deletion signals.
 
 ## Migration Compatibility
@@ -136,14 +133,14 @@ migration name, not a version for each table. SQLite's schema version is
 database-wide, so a change to an unrelated table should not invalidate every
 TTL registration.
 
-Record a per-table schema fingerprint when TTL is enabled or explicitly
+TTL records a per-table schema fingerprint when it is enabled or explicitly
 accepted. Include the table definition, primary-key identity and type, and
 expected TTL trigger identities. Keep the registration and last accepted
 schema separately from diagnostic migration information.
 
 ### Validation
 
-Proposed native functions:
+Native functions:
 
 - `ttl_validate()`: Report changed schema fingerprints and invalid table
   registrations, including tables with no pending expirations.
@@ -157,20 +154,25 @@ error. The worker must reject unsafe registrations and must not silently
 repair them. Explicit acceptance is not permission to transfer deadlines
 to another table.
 
-Expose these diagnostics through a Django database system check:
+Run these diagnostics through a Django database system check:
 
 ```sh
 python manage.py check --database default
 ```
 
-A developer may also run validation after a migration in CI or deployment.
+Run validation after a migration in CI or deployment. The database checks
+are not run by ordinary `manage.py check` without a database alias.
+`sqlite3ttl.W001` reports changed schema; `sqlite3ttl.E001` reports invalid
+registration; `sqlite3ttl.E002` reports validation failures; and
+`sqlite3ttl.W002` warns about incompatible incoming Django relations.
 No custom Django backend, migration interceptor, or automatic rebind is
 required.
 
 ### Repair
 
 Schema rebuilds, table drops, renames, and primary-key changes can invalidate
-registration. Document these limitations. A later explicit repair operation
+registration. If you must rebuild a registered table, preserve a backup and
+plan a deliberate metadata repair before resuming expiration. A later explicit repair operation
 may discard obsolete metadata and register the new table, or preserve
 deadlines when the developer can establish that the rows and keys are the
 same. Repair must be deliberate and transactional, not part of automatic
@@ -179,14 +181,14 @@ acceptance.
 ## First Version
 
 - [x] Add an optional Django AppConfig and connection receiver.
-- [ ] Record per-table schema fingerprints; implement validation, explicit schema acceptance and a Django system check.
-- [ ] Document schema changes that invalidate registration and the supported manual repair path; no automatic repair.
+- [x] Record per-table schema fingerprints; implement validation, explicit schema acceptance and a Django system check.
+- [x] Document schema changes that invalidate registration; no automatic repair.
 - [x] Decide deletion semantics: native SQL with database constraints; no ORM cascades or signals.
-- [ ] Add diagnostics and tests for incompatible incoming relations and native deletion behavior.
-- [ ] Add the instance-based `set_ttl` and `clear_ttl` functions.
+- [x] Add diagnostics and tests for incompatible incoming relations and native deletion behavior.
+- [x] Add the instance-based `set_ttl` and `clear_ttl` functions.
 - [x] Support common integer and UUID primary keys.
-- [ ] Test transaction rollback, multiple aliases, routing, invalidated registration after table rebuilds,
-  deletion behavior and process lifecycle using a real Django application.
+- [x] Test transaction rollback, multiple aliases, routing, invalidated registration,
+  deletion behavior and connection lifecycle using a real Django application.
 
 Django should remain a thin integration layer. The native extension is still
 responsible for expiration and maintenance.

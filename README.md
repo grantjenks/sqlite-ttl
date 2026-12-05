@@ -21,6 +21,8 @@ process to expire rows.
 - Transactional expiration scheduling and renewal
 - Native background maintenance with no Python cleanup code
 - Configurable maintenance, status reporting, and optional guarded connections
+- Schema validation and optional transactional expiration audit log
+- Optional Django integration
 - Tested on Linux, macOS, and Windows (x64 and ARM64)
 - Apache-2.0 licensed
 
@@ -105,7 +107,7 @@ extension loading enabled are required. The Windows matrix tests Python
 - [Implementation Details](https://github.com/grantjenks/sqlite-ttl/blob/main/docs/implementation.md): Metadata, background worker, and transactions.
 - [Performance](https://github.com/grantjenks/sqlite-ttl/blob/main/docs/performance.md): Benchmarks and tradeoffs.
 - [Development](https://github.com/grantjenks/sqlite-ttl/blob/main/docs/development.md): Building, testing, and releasing.
-- [Django Integration (Experimental)](https://github.com/grantjenks/sqlite-ttl/blob/main/docs/django.md): Optional connection setup and proposed model bindings.
+- [Django Integration (Experimental)](https://github.com/grantjenks/sqlite-ttl/blob/main/docs/django.md): Optional connection setup, model bindings, and migration validation.
 
 SQLite TTL is actively developed on [GitHub](https://github.com/grantjenks/sqlite-ttl).
 Please report bugs and suggestions in the [Issue Tracker](https://github.com/grantjenks/sqlite-ttl/issues).

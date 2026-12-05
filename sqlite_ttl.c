@@ -10,6 +10,14 @@ SQLITE_EXTENSION_INIT1
 
 #define POLL_MS 100
 #define BATCH 100
+#define AUDIT_RETENTION 604800
+#define AUDIT_SCHEMA "CREATE TABLE IF NOT EXISTS main._ttl_audit(" \
+ "id INTEGER PRIMARY KEY AUTOINCREMENT,table_name TEXT NOT NULL,row_id BLOB NOT NULL," \
+ "expires_at INTEGER NOT NULL,deleted_at INTEGER NOT NULL);" \
+ "CREATE INDEX IF NOT EXISTS main._ttl_audit_retention ON _ttl_audit(deleted_at);"
+#define FINGERPRINT_SCHEMA "CREATE TABLE IF NOT EXISTS main._ttl_schema(" \
+ "name TEXT PRIMARY KEY,table_sql TEXT NOT NULL,pk_type TEXT NOT NULL," \
+ "insert_sql TEXT NOT NULL,delete_sql TEXT NOT NULL,update_sql TEXT NOT NULL);"
 #define SCHEMA "CREATE TABLE IF NOT EXISTS main._ttl_tables(" \
  "name TEXT PRIMARY KEY, pk TEXT NOT NULL, token TEXT NOT NULL UNIQUE);" \
  "CREATE TABLE IF NOT EXISTS main._ttl_entries(" \
@@ -49,14 +57,16 @@ static int exec(sqlite3 *db, const char *sql) {
 
 static sqlite3_int64 now(void) { return (sqlite3_int64)time(NULL); }
 
-static int has_registry(sqlite3 *db) {
+static int has_table(sqlite3 *db,const char *name) {
     sqlite3_stmt *s = NULL;
     int rc = sqlite3_prepare_v2(db,
-        "SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='_ttl_tables'", -1, &s, NULL);
-    if(rc==SQLITE_OK) rc=sqlite3_step(s);
+        "SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?1", -1, &s, NULL);
+    if(rc==SQLITE_OK) {sqlite3_bind_text(s,1,name,-1,SQLITE_TRANSIENT);rc=sqlite3_step(s);}
     sqlite3_finalize(s);
     return rc==SQLITE_ROW ? 1 : rc==SQLITE_DONE ? 0 : -rc;
 }
+
+static int has_registry(sqlite3 *db) { return has_table(db,"_ttl_tables"); }
 
 /* SQLite applies the INT affinity rule before CHAR/CLOB/TEXT. Keep
    exact INTEGER and BLOB support; allow declarations with TEXT affinity
@@ -106,7 +116,7 @@ static int table_pk(sqlite3 *db, const char *name, char **out) {
 
 /* Triggers are the lifetime marker; dropping the table drops its markers.
    A rename, missing trigger or changed primary key fails closed. */
-static int validate(sqlite3 *db, const char *table, const char *pk, const char *token) {
+static int validate_markers(sqlite3 *db, const char *table, const char *pk, const char *token) {
     char *actual = NULL;
     int rc = table_pk(db, table, &actual);
     if (rc != SQLITE_OK) return rc;
@@ -127,23 +137,140 @@ static int validate(sqlite3 *db, const char *table, const char *pk, const char *
     return rc;
 }
 
-/* Old prototype databases without a config table use defaults. */
-static int config_value(sqlite3 *db,const char *name,int fallback) {
+/* Store exact schema SQL, not a hash: SQLite may rewrite it after ALTER.
+   Primary-key type and trigger bodies are identity invariants; other table
+   definition changes can be reviewed without automatically rebinding. */
+#define FINGERPRINT_SELECT "SELECT ?1," \
+ "(SELECT sql FROM main.sqlite_schema WHERE type='table' AND name=?1)," \
+ "(SELECT type FROM pragma_table_info(?1,'main') WHERE name=?2)," \
+ "(SELECT sql FROM main.sqlite_schema WHERE type='trigger' AND name=?3||'_i' AND tbl_name=?1)," \
+ "(SELECT sql FROM main.sqlite_schema WHERE type='trigger' AND name=?3||'_d' AND tbl_name=?1)," \
+ "(SELECT sql FROM main.sqlite_schema WHERE type='trigger' AND name=?3||'_u' AND tbl_name=?1)"
+
+static void bind_identity(sqlite3_stmt *s,const char *table,const char *pk,const char *token) {
+    sqlite3_bind_text(s,1,table,-1,SQLITE_TRANSIENT);
+    sqlite3_bind_text(s,2,pk,-1,SQLITE_TRANSIENT);
+    sqlite3_bind_text(s,3,token,-1,SQLITE_TRANSIENT);
+}
+
+static int capture_schema(sqlite3 *db,const char *table,const char *pk,const char *token) {
+    int rc=exec(db,FINGERPRINT_SCHEMA);
     sqlite3_stmt *s=NULL;
-    int value=fallback;
+    if(rc==SQLITE_OK) rc=sqlite3_prepare_v2(db,
+        "INSERT OR REPLACE INTO main._ttl_schema " FINGERPRINT_SELECT,-1,&s,NULL);
+    if(rc==SQLITE_OK){bind_identity(s,table,pk,token);rc=sqlite3_step(s);}
+    sqlite3_finalize(s);
+    return rc==SQLITE_DONE?SQLITE_OK:rc;
+}
+
+static int validate_schema(sqlite3 *db,const char *table,const char *pk,const char *token,
+                           const char **warning) {
+    if(warning) *warning=NULL;
+    int rc=validate_markers(db,table,pk,token);
+    if(rc!=SQLITE_OK) return rc;
+    int exists=has_table(db,"_ttl_schema");
+    if(exists<0) return -exists;
+    if(!exists) {
+        if(warning) *warning="No accepted schema fingerprint; review and accept explicitly";
+        return SQLITE_OK;
+    }
+    sqlite3_stmt *s=NULL;
+    rc=sqlite3_prepare_v2(db,
+       "WITH current_schema(name,table_sql,pk_type,insert_sql,delete_sql,update_sql) AS ("
+       FINGERPRINT_SELECT ") SELECT previous.name,"
+       "previous.pk_type IS current_schema.pk_type AND "
+       "previous.insert_sql IS current_schema.insert_sql AND "
+       "previous.delete_sql IS current_schema.delete_sql AND "
+       "previous.update_sql IS current_schema.update_sql,"
+       "previous.table_sql IS current_schema.table_sql "
+       "FROM current_schema LEFT JOIN main._ttl_schema previous USING(name)",-1,&s,NULL);
+    if(rc==SQLITE_OK){bind_identity(s,table,pk,token);rc=sqlite3_step(s);}
+    if(rc==SQLITE_ROW) {
+        if(sqlite3_column_type(s,0)==SQLITE_NULL) {
+            if(warning) *warning="No accepted schema fingerprint; review and accept explicitly";
+            rc=SQLITE_OK;
+        } else if(!sqlite3_column_int(s,1)) rc=SQLITE_SCHEMA;
+        else {
+            if(warning && !sqlite3_column_int(s,2)) *warning="Table definition changed; review and accept explicitly";
+            rc=SQLITE_OK;
+        }
+    }
+    sqlite3_finalize(s);
+    return rc;
+}
+
+static int validate(sqlite3 *db,const char *table,const char *pk,const char *token) {
+    return validate_schema(db,table,pk,token,NULL);
+}
+
+/* Old prototype databases without a config table use defaults. */
+static int read_config(sqlite3 *db,const char *name,int fallback,int *value) {
+    *value=fallback;
+    int exists=has_table(db,"_ttl_config");
+    if(exists<=0) return -exists;
+    sqlite3_stmt *s=NULL;
     int rc=sqlite3_prepare_v2(db,"SELECT value FROM main._ttl_config WHERE name=?1",-1,&s,NULL);
     if(rc==SQLITE_OK){sqlite3_bind_text(s,1,name,-1,SQLITE_TRANSIENT);rc=sqlite3_step(s);}
     if(rc==SQLITE_ROW) {
         sqlite3_int64 n=sqlite3_column_int64(s,0);
-        if(n>=1 && n<=INT_MAX) value=(int)n;
+        if(sqlite3_column_type(s,0)!=SQLITE_INTEGER || n<0 || n>INT_MAX) rc=SQLITE_RANGE;
+        else { *value=(int)n; rc=SQLITE_OK; }
+    } else if(rc==SQLITE_DONE) rc=SQLITE_OK;
+    sqlite3_finalize(s);
+    return rc;
+}
+
+static int config_value(sqlite3 *db,const char *name,int fallback) {
+    int value;
+    return read_config(db,name,fallback,&value)==SQLITE_OK?value:fallback;
+}
+
+static int prune_audit(sqlite3 *db,int batch) {
+    int retention;
+    int rc=read_config(db,"audit_retention_seconds",AUDIT_RETENTION,&retention);
+    if(rc!=SQLITE_OK) return rc;
+    if(!retention) return SQLITE_OK;
+    int exists=has_table(db,"_ttl_audit");
+    if(exists<=0) return -exists;
+    sqlite3_stmt *s=NULL;
+    rc=sqlite3_prepare_v2(db,"SELECT 1 FROM main._ttl_audit WHERE deleted_at<=?1 LIMIT 1",-1,&s,NULL);
+    if(rc==SQLITE_OK){sqlite3_bind_int64(s,1,now()-retention);rc=sqlite3_step(s);}
+    sqlite3_finalize(s);
+    if(rc==SQLITE_DONE) return SQLITE_OK;
+    if(rc!=SQLITE_ROW) return rc;
+    rc=exec(db,"BEGIN IMMEDIATE");
+    if(rc!=SQLITE_OK) return rc;
+    rc=read_config(db,"audit_retention_seconds",AUDIT_RETENTION,&retention);
+    if(rc==SQLITE_OK && retention) {
+        rc=sqlite3_prepare_v2(db,
+          "DELETE FROM main._ttl_audit WHERE id IN (SELECT id FROM main._ttl_audit "
+          "WHERE deleted_at<=?1 ORDER BY deleted_at,id LIMIT ?2)",-1,&s,NULL);
+        if(rc==SQLITE_OK){sqlite3_bind_int64(s,1,now()-retention);sqlite3_bind_int(s,2,batch);rc=sqlite3_step(s);}
+        sqlite3_finalize(s);
+        if(rc==SQLITE_DONE) rc=SQLITE_OK;
+    }
+    if(rc==SQLITE_OK) rc=exec(db,"COMMIT");
+    if(rc!=SQLITE_OK) exec(db,"ROLLBACK");
+    return rc;
+}
+
+static int log_delete(sqlite3 *db,const char *table,sqlite3_value *id,sqlite3_int64 expires) {
+    sqlite3_stmt *s=NULL;
+    int rc=sqlite3_prepare_v2(db,
+      "INSERT INTO main._ttl_audit(table_name,row_id,expires_at,deleted_at) VALUES(?1,?2,?3,?4)",-1,&s,NULL);
+    if(rc==SQLITE_OK){
+        sqlite3_bind_text(s,1,table,-1,SQLITE_TRANSIENT);sqlite3_bind_value(s,2,id);
+        sqlite3_bind_int64(s,3,expires);sqlite3_bind_int64(s,4,now());rc=sqlite3_step(s);
     }
     sqlite3_finalize(s);
-    return value;
+    return rc==SQLITE_DONE?(sqlite3_changes(db)==1?SQLITE_OK:SQLITE_CONSTRAINT):rc;
 }
 
 static int sweep(sqlite3 *db,int batch) {
     int exists=has_registry(db);
     if(exists<=0) return -exists;
+    int prune_rc=prune_audit(db,batch);
+    if(prune_rc!=SQLITE_OK) return prune_rc;
     /* Avoid taking the writer lock when no work is due. Recheck under the
        write transaction so a concurrent renewal cannot race deletion. */
     sqlite3_stmt *due = NULL;
@@ -155,11 +282,14 @@ static int sweep(sqlite3 *db,int batch) {
     if(rc!=SQLITE_ROW) return rc;
     rc = exec(db, "BEGIN IMMEDIATE");
     if (rc != SQLITE_OK) return rc;
+    int audit=0;
+    rc=read_config(db,"audit",0,&audit);
+    if(rc!=SQLITE_OK || audit>1){exec(db,"ROLLBACK");return rc==SQLITE_OK?SQLITE_RANGE:rc;}
     sqlite3_int64 cutoff = now();
     for (int i=0; i<batch; i++) {
         sqlite3_stmt *s = NULL;
         rc = sqlite3_prepare_v2(db,
-          "SELECT e.table_name,e.row_id,t.pk,t.token FROM main._ttl_entries e "
+          "SELECT e.table_name,e.row_id,t.pk,t.token,e.expires_at FROM main._ttl_entries e "
           "LEFT JOIN main._ttl_tables t ON t.name=e.table_name "
           "WHERE expires_at<=?1 ORDER BY expires_at,table_name,row_id LIMIT 1", -1,&s,NULL);
         if (rc == SQLITE_OK) { sqlite3_bind_int64(s,1,cutoff); rc=sqlite3_step(s); }
@@ -169,6 +299,7 @@ static int sweep(sqlite3 *db,int batch) {
         sqlite3_value *id=sqlite3_value_dup(sqlite3_column_value(s,1));
         char *pk=sqlite3_column_type(s,2)==SQLITE_NULL ? NULL : sqlite3_mprintf("%s",sqlite3_column_text(s,2));
         char *token=sqlite3_column_type(s,3)==SQLITE_NULL ? NULL : sqlite3_mprintf("%s",sqlite3_column_text(s,3));
+        sqlite3_int64 expires=sqlite3_column_int64(s,4);
         sqlite3_finalize(s);
         rc=table && pk && token && id ? validate(db,table,pk,token) : SQLITE_SCHEMA;
         if (rc==SQLITE_OK) {
@@ -177,6 +308,7 @@ static int sweep(sqlite3 *db,int batch) {
             sqlite3_free(sql);
             if (rc==SQLITE_OK) { sqlite3_bind_value(s,1,id); rc=sqlite3_step(s); }
             sqlite3_finalize(s);
+            int deleted=rc==SQLITE_DONE && sqlite3_changes(db)>0;
             if (rc==SQLITE_DONE) {
                 /* A BEFORE DELETE trigger can use RAISE(IGNORE). Don't
                    silently clear the deadline if the target survives. */
@@ -186,6 +318,10 @@ static int sweep(sqlite3 *db,int batch) {
                 if(rc==SQLITE_OK){sqlite3_bind_value(s,1,id);rc=sqlite3_step(s);}
                 sqlite3_finalize(s);
                 if(rc==SQLITE_ROW) rc=SQLITE_CONSTRAINT;
+            }
+            if(rc==SQLITE_DONE && deleted && audit) {
+                rc=log_delete(db,table,id,expires);
+                if(rc==SQLITE_OK) rc=SQLITE_DONE;
             }
             if (rc==SQLITE_DONE) {
                 rc=sqlite3_prepare_v2(db,
@@ -297,6 +433,77 @@ static void error(sqlite3_context *ctx,int rc,const char *msg) {
     sqlite3_result_error_code(ctx,rc);
 }
 
+static void json_string(sqlite3_str *out,const char *value) {
+    sqlite3_str_appendchar(out,1,'"');
+    for(const unsigned char *p=(const unsigned char *)value;*p;p++){
+        if(*p=='"' || *p=='\\'){sqlite3_str_appendchar(out,1,'\\');sqlite3_str_appendchar(out,1,(char)*p);}
+        else if(*p<32) sqlite3_str_appendf(out,"\\u%04x",(unsigned)*p);
+        else sqlite3_str_appendchar(out,1,(char)*p);
+    }
+    sqlite3_str_appendchar(out,1,'"');
+}
+
+static void validate_all(sqlite3_context *ctx,int argc,sqlite3_value **v) {
+    (void)argc;(void)v;
+    Context *c=sqlite3_user_data(ctx);
+    int exists=has_registry(c->db);
+    if(exists==0){sqlite3_result_text(ctx,"[]",-1,SQLITE_STATIC);return;}
+    if(exists<0){error(ctx,-exists,"Cannot read TTL registry");return;}
+    sqlite3_str *out=sqlite3_str_new(c->db);
+    sqlite3_str_appendchar(out,1,'[');
+    sqlite3_stmt *s=NULL;
+    int rc=sqlite3_prepare_v2(c->db,"SELECT name,pk,token FROM main._ttl_tables ORDER BY name",-1,&s,NULL);
+    int count=0;
+    while(rc==SQLITE_OK && (rc=sqlite3_step(s))==SQLITE_ROW){
+        const char *table=(const char *)sqlite3_column_text(s,0);
+        const char *pk=(const char *)sqlite3_column_text(s,1);
+        const char *token=(const char *)sqlite3_column_text(s,2);
+        const char *warning=NULL;
+        int valid=validate_schema(c->db,table,pk,token,&warning);
+        if(valid!=SQLITE_OK || warning){
+            if(count++) sqlite3_str_appendchar(out,1,',');
+            sqlite3_str_appendall(out,"{\"table\":");
+            json_string(out,table);
+            sqlite3_str_appendall(out,",\"status\":");
+            json_string(out,valid==SQLITE_OK?"warning":"error");
+            sqlite3_str_appendall(out,",\"message\":");
+            json_string(out,valid==SQLITE_OK?warning:"Registered primary key, table identity or trigger definition is invalid");
+            sqlite3_str_appendchar(out,1,'}');
+        }
+        rc=SQLITE_OK;
+    }
+    sqlite3_finalize(s);
+    sqlite3_str_appendchar(out,1,']');
+    char *result=sqlite3_str_finish(out);
+    if(!result){sqlite3_result_error_nomem(ctx);return;}
+    if(rc!=SQLITE_DONE){sqlite3_free(result);error(ctx,rc,"Cannot read TTL registry");return;}
+    sqlite3_result_text(ctx,result,-1,sqlite3_free);
+}
+
+static void accept_schema(sqlite3_context *ctx,int argc,sqlite3_value **v) {
+    (void)argc;
+    Context *c=sqlite3_user_data(ctx);
+    const char *table=(const char *)sqlite3_value_text(v[0]);
+    if(!table){error(ctx,SQLITE_MISUSE,"Expected registered table");return;}
+    int rc=exec(c->db,"SAVEPOINT ttl_accept_schema");
+    if(rc!=SQLITE_OK){error(ctx,rc,"Could not begin schema acceptance");return;}
+    sqlite3_stmt *s=NULL;
+    rc=sqlite3_prepare_v2(c->db,"SELECT pk,token FROM main._ttl_tables WHERE name=?1",-1,&s,NULL);
+    if(rc==SQLITE_OK){sqlite3_bind_text(s,1,table,-1,SQLITE_TRANSIENT);rc=sqlite3_step(s);}
+    if(rc==SQLITE_ROW){
+        const char *pk=(const char *)sqlite3_column_text(s,0);
+        const char *token=(const char *)sqlite3_column_text(s,1);
+        rc=validate(c->db,table,pk,token);
+        if(rc==SQLITE_OK) rc=capture_schema(c->db,table,pk,token);
+    }else if(rc==SQLITE_DONE) rc=SQLITE_NOTFOUND;
+    sqlite3_finalize(s);
+    if(rc==SQLITE_OK) rc=exec(c->db,"RELEASE ttl_accept_schema");
+    if(rc!=SQLITE_OK){
+        exec(c->db,"ROLLBACK TO ttl_accept_schema; RELEASE ttl_accept_schema");
+        error(ctx,rc,"Cannot accept an invalid TTL registration");
+    }else sqlite3_result_int(ctx,1);
+}
+
 static void enable(sqlite3_context *ctx,int argc,sqlite3_value **v) {
     (void)argc;
     Context *c=sqlite3_user_data(ctx);
@@ -336,6 +543,7 @@ static void enable(sqlite3_context *ctx,int argc,sqlite3_value **v) {
           token,table,pk,pk,table,pk,pk);
         rc=sql ? exec(db,sql) : SQLITE_NOMEM;
         sqlite3_free(sql);
+        if(rc==SQLITE_OK) rc=capture_schema(db,table,pk,token);
     } else sqlite3_finalize(s);
     sqlite3_free(pk);
     if(rc==SQLITE_OK) rc=exec(db,"RELEASE ttl_enable");
@@ -457,6 +665,8 @@ static void config(sqlite3_context *ctx,int argc,sqlite3_value **v) {
     if(name && !strcmp(name,"poll_interval_ms")){fallback=POLL_MS;min=10;max=60000;}
     else if(name && !strcmp(name,"batch_size")){fallback=BATCH;max=10000;}
     else if(name && !strcmp(name,"max_lag_seconds")){fallback=60;max=86400;}
+    else if(name && !strcmp(name,"audit")){fallback=0;min=0;max=1;}
+    else if(name && !strcmp(name,"audit_retention_seconds")){fallback=AUDIT_RETENTION;min=0;max=INT_MAX;}
     else {error(ctx,SQLITE_MISUSE,"unknown TTL configuration setting");return;}
     if(argc==1){sqlite3_result_int(ctx,config_value(c->db,name,fallback));return;}
     sqlite3_int64 val=sqlite3_value_int64(v[1]);
@@ -465,16 +675,20 @@ static void config(sqlite3_context *ctx,int argc,sqlite3_value **v) {
     }
     int exists=has_registry(c->db);
     if(exists<=0){error(ctx,SQLITE_MISUSE,"enable TTL on a table before configuring maintenance");return;}
-    int rc=exec(c->db,"CREATE TABLE IF NOT EXISTS main._ttl_config(name TEXT PRIMARY KEY,value INTEGER NOT NULL)");
+    int rc=exec(c->db,"SAVEPOINT ttl_config");
+    if(rc!=SQLITE_OK){error(ctx,rc,"could not begin TTL configuration");return;}
+    rc=exec(c->db,"CREATE TABLE IF NOT EXISTS main._ttl_config(name TEXT PRIMARY KEY,value INTEGER NOT NULL)");
+    if(rc==SQLITE_OK && !strcmp(name,"audit") && val==1) rc=exec(c->db,AUDIT_SCHEMA);
     sqlite3_stmt *s=NULL;
     if(rc==SQLITE_OK) rc=sqlite3_prepare_v2(c->db,
         "INSERT INTO main._ttl_config VALUES(?1,?2) ON CONFLICT(name) DO UPDATE SET value=excluded.value",-1,&s,NULL);
     if(rc==SQLITE_OK){sqlite3_bind_text(s,1,name,-1,SQLITE_TRANSIENT);sqlite3_bind_int64(s,2,val);rc=sqlite3_step(s);}
     sqlite3_finalize(s);
-    if(rc==SQLITE_DONE){
+    if(rc==SQLITE_DONE) rc=exec(c->db,"RELEASE ttl_config");
+    if(rc==SQLITE_OK){
         if(c->worker){ttl_mutex_lock(&c->worker->lock);ttl_cond_signal(&c->worker->wake);ttl_mutex_unlock(&c->worker->lock);}
         sqlite3_result_int64(ctx,val);
-    } else error(ctx,rc,"could not persist TTL configuration");
+    } else {exec(c->db,"ROLLBACK TO ttl_config; RELEASE ttl_config");error(ctx,rc,"could not persist TTL configuration");}
 }
 
 static void auto_register(sqlite3_context *ctx,int argc,sqlite3_value **v) {
@@ -502,7 +716,7 @@ static int initialize(sqlite3 *db,char **err,const sqlite3_api_routines *api) {
     c->db=db;c->refs=1;
     const struct {const char *name; int n; void (*fn)(sqlite3_context*,int,sqlite3_value**);} funcs[]={
       {"ttl_enable",1,enable},{"ttl_set",3,set_ttl},{"ttl_clear",2,set_ttl},{"ttl_status",0,status},
-      {"ttl_auto_register",0,auto_register},{"ttl_config",1,config},{"ttl_config",2,config}
+      {"ttl_validate",0,validate_all},{"ttl_accept_schema",1,accept_schema},{"ttl_auto_register",0,auto_register},{"ttl_config",1,config},{"ttl_config",2,config}
     };
     int rc=SQLITE_OK;
     size_t registered=0;

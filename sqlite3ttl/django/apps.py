@@ -17,6 +17,8 @@ class SQLiteTTLConfig(AppConfig):
     verbose_name = "SQLite TTL"
 
     def ready(self):
+        from . import checks  # Register database-aware checks.
+
         connection_created.connect(
             load_ttl,
             dispatch_uid="sqlite3ttl.django.load_ttl",

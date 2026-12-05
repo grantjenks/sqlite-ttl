@@ -9,8 +9,7 @@ on invalid arguments or database errors.
 ### ttl_enable(table)
 
 Register a table in the main database for expiration. The table must exist
-and have a single explicitly declared INTEGER, TEXT or BLOB primary key. The development
-branch also accepts declarations with TEXT affinity (for example CHAR(32) and
+and have a single explicitly declared INTEGER, TEXT or BLOB primary key. Version 0.3 also accepts declarations with TEXT affinity (for example CHAR(32) and
 VARCHAR(100)).
 Registration creates internal metadata and triggers but does not change the
 table's columns or indexes. Calling it again validates an existing
@@ -44,15 +43,30 @@ The first two govern native worker polling and batch size. The last is a
 stored application policy hint; it does not itself prevent queries. The
 Python guard accepts its own explicit policy parameters.
 
-Proposed audit settings (not implemented yet):
+Audit settings:
 
 | Setting | Default | Range |
 | --- | --- | --- |
 | audit | 0 | 0 or 1 |
-| audit_retention_seconds | 604800 | 0 (indefinite) or positive integer seconds |
+| audit_retention_seconds | 604800 | 0 (indefinite)–2,147,483,647 seconds |
 
-See [Expiration Audit Log](implementation.md#expiration-audit-log-proposed)
+See [Expiration Audit Log](implementation.md#expiration-audit-log)
 for transactional semantics and retention.
+
+### ttl_validate()
+
+Return a JSON array of diagnostics for registered tables, including tables
+with no scheduled expirations. Each diagnostic contains `table`, `status`
+(`warning` or `error`), and `message`. An empty array means no issues
+were detected. A missing accepted fingerprint (including pre-0.3 databases)
+or changed table definition with intact key and trigger identity is a warning.
+Invalid key or trigger identity is an error.
+
+### ttl_accept_schema(table)
+
+Explicitly accept the current table definition after reviewing warnings.
+Requires intact registered table, primary key and trigger identity. Does
+not recreate triggers or modify deadlines. Returns 1 on success.
 
 ### ttl_status()
 

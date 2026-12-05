@@ -1,4 +1,5 @@
 import pathlib
+import json
 from contextlib import closing
 import sqlite3
 import subprocess
@@ -57,6 +58,95 @@ class TTLTests(unittest.TestCase):
         subprocess.run([sys.executable, "-c", script, str(self.path)],
                        cwd=pathlib.Path(__file__).resolve().parent, check=True,
                        timeout=15)
+
+    def test_schema_validation_and_acceptance(self):
+        self.assertEqual(json.loads(self.db.execute("SELECT ttl_validate()").fetchone()[0]), [])
+        self.db.execute("ALTER TABLE items ADD COLUMN extra TEXT")
+        result = json.loads(self.db.execute("SELECT ttl_validate()").fetchone()[0])
+        self.assertEqual([(r["table"], r["status"]) for r in result], [("items", "warning")])
+        self.set(1, 60)
+        deadline = self.db.execute("SELECT expires_at FROM _ttl_entries").fetchone()
+        self.db.execute("SELECT ttl_accept_schema('items')")
+        self.assertEqual(self.db.execute("SELECT expires_at FROM _ttl_entries").fetchone(), deadline)
+        self.assertEqual(self.db.execute("SELECT ttl_validate()").fetchone()[0], "[]")
+        self.db.commit()
+        token, = self.db.execute("SELECT token FROM _ttl_tables").fetchone()
+        self.db.execute(f'DROP TRIGGER "{token}_d"')
+        self.db.execute(f'CREATE TRIGGER "{token}_d" AFTER DELETE ON items BEGIN SELECT 1; END')
+        self.db.commit()
+        result = json.loads(self.db.execute("SELECT ttl_validate()").fetchone()[0])
+        self.assertEqual(result[0]["status"], "error")
+        with self.assertRaises(sqlite3.Error):
+            self.db.execute("SELECT ttl_accept_schema('items')")
+
+    def test_legacy_schema_requires_explicit_acceptance(self):
+        self.db.execute("DROP TABLE _ttl_schema")
+        result = json.loads(self.db.execute("SELECT ttl_validate()").fetchone()[0])
+        self.assertEqual(result[0]["status"], "warning")
+        self.db.execute("SELECT ttl_enable('items')")
+        self.assertEqual(json.loads(self.db.execute("SELECT ttl_validate()").fetchone()[0])[0]["status"], "warning")
+        self.db.execute("SELECT ttl_accept_schema('items')")
+        self.assertEqual(self.db.execute("SELECT ttl_validate()").fetchone()[0], "[]")
+
+    def test_audit_and_retention(self):
+        self.assertEqual(self.db.execute("SELECT ttl_config('audit')").fetchone()[0], 0)
+        self.assertEqual(self.db.execute("SELECT ttl_config('audit_retention_seconds')").fetchone()[0], 604800)
+        self.db.execute("SELECT ttl_config('audit',1)")
+        self.db.execute("SELECT ttl_config('audit_retention_seconds',0)")
+        self.set(1, 0)
+        self.db.commit()
+        self.eventually([2])
+        first = self.db.execute("SELECT id,table_name,row_id,typeof(row_id),expires_at,deleted_at FROM _ttl_audit").fetchone()
+        self.assertEqual(first[1:4], ("items", 1, "integer"))
+        self.assertLessEqual(first[4], first[5])
+        with self.db:
+            self.db.execute("UPDATE _ttl_audit SET deleted_at=0")
+            self.db.execute("SELECT ttl_config('audit',0)")
+            self.set(2,0)
+        self.eventually([])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM _ttl_audit").fetchone()[0],1)
+        with self.db:
+            self.db.execute("SELECT ttl_config('audit_retention_seconds',1)")
+        self.wait_until(lambda: self.db.execute("SELECT count(*) FROM _ttl_audit").fetchone()[0]==0)
+        with self.db:
+            self.db.execute("SELECT ttl_config('audit',1)")
+            self.db.execute("SELECT ttl_config('audit_retention_seconds',0)")
+            self.db.execute("CREATE TABLE txt(id TEXT PRIMARY KEY)")
+            self.db.execute("SELECT ttl_enable('txt')")
+            self.db.execute("INSERT INTO txt VALUES('001')")
+            self.db.execute("SELECT ttl_set('txt','001',0)")
+        self.wait_until(lambda: self.db.execute("SELECT count(*) FROM _ttl_audit").fetchone()[0]==1)
+        record = self.db.execute("SELECT id,row_id,typeof(row_id) FROM _ttl_audit").fetchone()
+        self.assertGreater(record[0],first[0])
+        self.assertEqual(record[1:], ("001","text"))
+
+    def test_audit_direct_expirations_only(self):
+        self.db.execute("PRAGMA foreign_keys=ON")
+        self.db.execute("SELECT ttl_config('audit',1)")
+        with self.db:
+            self.db.execute("CREATE TABLE child(id INTEGER PRIMARY KEY,parent INTEGER REFERENCES items(id) ON DELETE CASCADE)")
+            self.db.execute("SELECT ttl_enable('child')")
+            self.db.execute("INSERT INTO child VALUES(1,1)")
+            self.db.execute("SELECT ttl_set('child',1,60)")
+            self.db.execute("DELETE FROM items WHERE id=2")
+            self.set(1,0)
+        self.eventually([])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM child").fetchone()[0],0)
+        self.assertEqual(self.db.execute("SELECT table_name,row_id FROM _ttl_audit").fetchall(),[("items",1)])
+
+    def test_audit_failure_rolls_back_deletion(self):
+        self.db.execute("SELECT ttl_config('audit',1)")
+        self.db.execute("CREATE TRIGGER reject_audit BEFORE INSERT ON _ttl_audit "
+                        "BEGIN SELECT RAISE(ABORT,'reject'); END")
+        self.set(1,0)
+        self.db.commit()
+        self.wait_until(lambda: int(self.status()['consecutive_errors'])>0)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM items").fetchone()[0],2)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM _ttl_audit").fetchone()[0],0)
+        self.db.execute("DROP TRIGGER reject_audit")
+        self.db.commit()
+        self.eventually([2])
+        self.assertEqual(self.db.execute("SELECT row_id FROM _ttl_audit").fetchone()[0],1)
 
     def test_idle_expiration(self):
         self.set(1, 1)
