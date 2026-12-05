@@ -13,7 +13,7 @@ SQLITE_EXTENSION_INIT1
 #define SCHEMA "CREATE TABLE IF NOT EXISTS main._ttl_tables(" \
  "name TEXT PRIMARY KEY, pk TEXT NOT NULL, token TEXT NOT NULL UNIQUE);" \
  "CREATE TABLE IF NOT EXISTS main._ttl_entries(" \
- "table_name TEXT NOT NULL,row_id INTEGER NOT NULL,set_at INTEGER NOT NULL," \
+ "table_name TEXT NOT NULL,row_id BLOB NOT NULL,set_at INTEGER NOT NULL," \
  "ttl_seconds INTEGER NOT NULL,expires_at INTEGER NOT NULL," \
  "PRIMARY KEY(table_name,row_id));" \
  "CREATE INDEX IF NOT EXISTS main._ttl_due ON _ttl_entries(expires_at,table_name,row_id);"
@@ -56,7 +56,7 @@ static int has_registry(sqlite3 *db) {
     return rc==SQLITE_ROW ? 1 : rc==SQLITE_DONE ? 0 : -rc;
 }
 
-/* Only explicitly named, single-column INTEGER PRIMARY KEY tables. */
+/* Only explicitly named, single-column INTEGER, TEXT or BLOB primary keys. */
 static int table_pk(sqlite3 *db, const char *name, char **out) {
     sqlite3_stmt *s = NULL;
     int rc, count = 0;
@@ -72,7 +72,7 @@ static int table_pk(sqlite3 *db, const char *name, char **out) {
         if (sqlite3_column_int(s,2)) {
             count++;
             const char *type = (const char *)sqlite3_column_text(s,1);
-            if (count == 1 && type && !sqlite3_stricmp(type,"INTEGER"))
+            if (count == 1 && type && (!sqlite3_stricmp(type,"INTEGER") || !sqlite3_stricmp(type,"TEXT") || !sqlite3_stricmp(type,"BLOB")))
                 *out = sqlite3_mprintf("%s", sqlite3_column_text(s,0));
         }
         rc = SQLITE_OK;
@@ -131,16 +131,16 @@ static int sweep(sqlite3 *db) {
         if (rc == SQLITE_DONE) { sqlite3_finalize(s); rc=SQLITE_OK; break; }
         if (rc != SQLITE_ROW) { sqlite3_finalize(s); break; }
         char *table=sqlite3_mprintf("%s",sqlite3_column_text(s,0));
-        sqlite3_int64 id=sqlite3_column_int64(s,1);
+        sqlite3_value *id=sqlite3_value_dup(sqlite3_column_value(s,1));
         char *pk=sqlite3_column_type(s,2)==SQLITE_NULL ? NULL : sqlite3_mprintf("%s",sqlite3_column_text(s,2));
         char *token=sqlite3_column_type(s,3)==SQLITE_NULL ? NULL : sqlite3_mprintf("%s",sqlite3_column_text(s,3));
         sqlite3_finalize(s);
-        rc=table && pk && token ? validate(db,table,pk,token) : SQLITE_SCHEMA;
+        rc=table && pk && token && id ? validate(db,table,pk,token) : SQLITE_SCHEMA;
         if (rc==SQLITE_OK) {
             char *sql=sqlite3_mprintf("DELETE FROM main.\"%w\" WHERE \"%w\"=?1",table,pk);
             rc=sql ? sqlite3_prepare_v2(db,sql,-1,&s,NULL) : SQLITE_NOMEM;
             sqlite3_free(sql);
-            if (rc==SQLITE_OK) { sqlite3_bind_int64(s,1,id); rc=sqlite3_step(s); }
+            if (rc==SQLITE_OK) { sqlite3_bind_value(s,1,id); rc=sqlite3_step(s); }
             sqlite3_finalize(s);
             if (rc==SQLITE_DONE) {
                 /* A BEFORE DELETE trigger can use RAISE(IGNORE). Don't
@@ -148,7 +148,7 @@ static int sweep(sqlite3 *db) {
                 sql=sqlite3_mprintf("SELECT 1 FROM main.\"%w\" WHERE \"%w\"=?1",table,pk);
                 rc=sql ? sqlite3_prepare_v2(db,sql,-1,&s,NULL) : SQLITE_NOMEM;
                 sqlite3_free(sql);
-                if(rc==SQLITE_OK){sqlite3_bind_int64(s,1,id);rc=sqlite3_step(s);}
+                if(rc==SQLITE_OK){sqlite3_bind_value(s,1,id);rc=sqlite3_step(s);}
                 sqlite3_finalize(s);
                 if(rc==SQLITE_ROW) rc=SQLITE_CONSTRAINT;
             }
@@ -157,13 +157,13 @@ static int sweep(sqlite3 *db) {
                     "DELETE FROM main._ttl_entries WHERE table_name=?1 AND row_id=?2",-1,&s,NULL);
                 if (rc==SQLITE_OK) {
                     sqlite3_bind_text(s,1,table,-1,SQLITE_TRANSIENT);
-                    sqlite3_bind_int64(s,2,id); rc=sqlite3_step(s);
+                    sqlite3_bind_value(s,2,id); rc=sqlite3_step(s);
                 }
                 sqlite3_finalize(s);
                 if (rc==SQLITE_DONE) rc=SQLITE_OK;
             }
         }
-        sqlite3_free(table); sqlite3_free(pk); sqlite3_free(token);
+        sqlite3_free(table); sqlite3_free(pk); sqlite3_free(token); sqlite3_value_free(id);
         if (rc!=SQLITE_OK) break;
     }
     if (rc==SQLITE_OK) rc=exec(db,"COMMIT");
@@ -254,7 +254,7 @@ static void enable(sqlite3_context *ctx,int argc,sqlite3_value **v) {
     const char *table=(const char *)sqlite3_value_text(v[0]);
     char *pk=NULL;
     int rc=table_pk(db,table,&pk);
-    if(rc!=SQLITE_OK) { error(ctx,rc,"TTL requires an ordinary table with a single INTEGER PRIMARY KEY"); return; }
+    if(rc!=SQLITE_OK) { error(ctx,rc,"TTL requires an ordinary table with a single INTEGER, TEXT or BLOB PRIMARY KEY"); return; }
     rc=start(c);
     if(rc!=SQLITE_OK) { sqlite3_free(pk); error(ctx,rc,"TTL requires a writable file database and worker thread"); return; }
     rc=exec(db,"SAVEPOINT ttl_enable");
@@ -277,11 +277,11 @@ static void enable(sqlite3_context *ctx,int argc,sqlite3_value **v) {
         char *sql=sqlite3_mprintf(
           "INSERT INTO main._ttl_tables VALUES(%Q,%Q,%Q);"
           "CREATE TRIGGER main.\"%w_i\" AFTER INSERT ON \"%w\" BEGIN "
-          "DELETE FROM _ttl_entries WHERE table_name=%Q AND row_id=new.\"%w\"; END;"
+          "DELETE FROM _ttl_entries WHERE table_name=%Q AND +row_id IS +new.\"%w\" COLLATE BINARY; END;"
           "CREATE TRIGGER main.\"%w_d\" AFTER DELETE ON \"%w\" BEGIN "
-          "DELETE FROM _ttl_entries WHERE table_name=%Q AND row_id=old.\"%w\"; END;"
-          "CREATE TRIGGER main.\"%w_u\" AFTER UPDATE ON \"%w\" WHEN old.\"%w\" IS NOT new.\"%w\" BEGIN "
-          "DELETE FROM _ttl_entries WHERE table_name=%Q AND row_id IN(old.\"%w\",new.\"%w\"); END;",
+          "DELETE FROM _ttl_entries WHERE table_name=%Q AND +row_id IS +old.\"%w\" COLLATE BINARY; END;"
+          "CREATE TRIGGER main.\"%w_u\" AFTER UPDATE ON \"%w\" WHEN +old.\"%w\" COLLATE BINARY IS NOT +new.\"%w\" COLLATE BINARY BEGIN "
+          "DELETE FROM _ttl_entries WHERE table_name=%Q AND (+row_id IS +old.\"%w\" COLLATE BINARY OR +row_id IS +new.\"%w\" COLLATE BINARY); END;",
           table,pk,token,token,table,table,pk,token,table,table,pk,
           token,table,pk,pk,table,pk,pk);
         rc=sql ? exec(db,sql) : SQLITE_NOMEM;
@@ -299,11 +299,13 @@ static void enable(sqlite3_context *ctx,int argc,sqlite3_value **v) {
 static void set_ttl(sqlite3_context *ctx,int argc,sqlite3_value **v) {
     Context *c=sqlite3_user_data(ctx); sqlite3 *db=c->db;
     const char *table=(const char *)sqlite3_value_text(v[0]);
-    if(!table || sqlite3_value_type(v[1])!=SQLITE_INTEGER ||
+    int keytype=sqlite3_value_type(v[1]);
+    if(!table || (keytype!=SQLITE_INTEGER && keytype!=SQLITE_TEXT && keytype!=SQLITE_BLOB) ||
        (argc==3 && sqlite3_value_type(v[2])!=SQLITE_INTEGER)) {
-        error(ctx,SQLITE_MISMATCH,"expected table, integer key, and integer TTL"); return;
+        error(ctx,SQLITE_MISMATCH,"expected table, INTEGER/TEXT/BLOB key, and integer TTL"); return;
     }
-    sqlite3_int64 id=sqlite3_value_int64(v[1]), t=now(), ttl=argc==3?sqlite3_value_int64(v[2]):0;
+    sqlite3_value *id=NULL;
+    sqlite3_int64 t=now(), ttl=argc==3?sqlite3_value_int64(v[2]):0;
     if(argc==3 && ((ttl>0 && t>INT64_MAX-ttl) || (ttl<0 && t<INT64_MIN-ttl))) {
         error(ctx,SQLITE_RANGE,"TTL deadline overflow"); return;
     }
@@ -319,12 +321,32 @@ static void set_ttl(sqlite3_context *ctx,int argc,sqlite3_value **v) {
     } else if(rc==SQLITE_DONE) rc=SQLITE_NOTFOUND;
     sqlite3_finalize(s);
     s=NULL;
-    if(rc==SQLITE_OK && argc==3) {
-        char *sql=sqlite3_mprintf("SELECT 1 FROM main.\"%w\" WHERE \"%w\"=?1",table,pk);
+    if(rc==SQLITE_OK) {
+        /* Resolve the actual stored key using the table's affinity and
+           collation. Store that value, not the caller's possibly equivalent
+           spelling or storage class. */
+        char *sql=sqlite3_mprintf("SELECT \"%w\" FROM main.\"%w\" WHERE \"%w\"=?1",pk,table,pk);
         rc=sql ? sqlite3_prepare_v2(db,sql,-1,&s,NULL) : SQLITE_NOMEM;
         sqlite3_free(sql);
-        if(rc==SQLITE_OK){sqlite3_bind_int64(s,1,id);rc=sqlite3_step(s);}
-        rc=rc==SQLITE_ROW?SQLITE_OK:rc==SQLITE_DONE?SQLITE_NOTFOUND:rc;
+        if(rc==SQLITE_OK){sqlite3_bind_value(s,1,v[1]);rc=sqlite3_step(s);}
+        if(rc==SQLITE_ROW) {
+            int ty=sqlite3_column_type(s,0);
+            if(ty!=SQLITE_INTEGER && ty!=SQLITE_TEXT && ty!=SQLITE_BLOB) rc=SQLITE_MISMATCH;
+            else { id=sqlite3_value_dup(sqlite3_column_value(s,0)); rc=id?SQLITE_OK:SQLITE_NOMEM; }
+        } else if(rc==SQLITE_DONE && argc==2) {
+            id=sqlite3_value_dup(v[1]); rc=id?SQLITE_OK:SQLITE_NOMEM;
+        } else if(rc==SQLITE_DONE) rc=SQLITE_NOTFOUND;
+        sqlite3_finalize(s); s=NULL;
+    }
+    /* Old prototype databases had INTEGER affinity on the metadata key.
+       Do not let that silently coerce numeric-looking TEXT keys. */
+    if(rc==SQLITE_OK && sqlite3_value_type(id)!=SQLITE_INTEGER) {
+        rc=sqlite3_prepare_v2(db,"SELECT type FROM pragma_table_info('_ttl_entries','main') WHERE name='row_id'",-1,&s,NULL);
+        if(rc==SQLITE_OK) rc=sqlite3_step(s);
+        if(rc==SQLITE_ROW) {
+            const char *type=(const char *)sqlite3_column_text(s,0);
+            rc=type && !sqlite3_stricmp(type,"BLOB") ? SQLITE_OK : SQLITE_MISMATCH;
+        } else if(rc==SQLITE_DONE) rc=SQLITE_SCHEMA;
         sqlite3_finalize(s); s=NULL;
     }
     sqlite3_free(pk);
@@ -334,17 +356,18 @@ static void set_ttl(sqlite3_context *ctx,int argc,sqlite3_value **v) {
           "DELETE FROM main._ttl_entries WHERE table_name=?1 AND row_id=?2";
         rc=sqlite3_prepare_v2(db,sql,-1,&s,NULL);
         if(rc==SQLITE_OK){
-            sqlite3_bind_text(s,1,table,-1,SQLITE_TRANSIENT); sqlite3_bind_int64(s,2,id);
+            sqlite3_bind_text(s,1,table,-1,SQLITE_TRANSIENT); sqlite3_bind_value(s,2,id);
             if(argc==3){sqlite3_bind_int64(s,3,t);sqlite3_bind_int64(s,4,ttl);sqlite3_bind_int64(s,5,t+ttl);}
             rc=sqlite3_step(s);
         }
         sqlite3_finalize(s);
     }
+    sqlite3_value_free(id);
     if(rc==SQLITE_DONE) rc=exec(db,"RELEASE ttl_set");
     if(rc==SQLITE_OK) sqlite3_result_int(ctx,1);
     else {
         exec(db,"ROLLBACK TO ttl_set; RELEASE ttl_set");
-        error(ctx,rc,"TTL set/clear failed: table must be registered and row must exist");
+        error(ctx,rc,"TTL set/clear failed: check registration, key type, row existence and metadata schema");
     }
 }
 

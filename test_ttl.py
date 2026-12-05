@@ -3,6 +3,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
+import uuid
 from demo import connect
 
 class TTLTests(unittest.TestCase):
@@ -119,6 +120,53 @@ class TTLTests(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT count(*) FROM _ttl_entries").fetchone()[0],1)
         self.db.execute("DROP TRIGGER block_delete")
         self.eventually([2])
+
+    def test_uuid_text_and_blob(self):
+        for typ, key in [("TEXT", str(uuid.uuid4())), ("BLOB", uuid.uuid4().bytes)]:
+            table = "uuid_" + typ.lower()
+            self.db.execute(f"CREATE TABLE {table}(id {typ} PRIMARY KEY NOT NULL, data TEXT) WITHOUT ROWID")
+            self.db.execute("SELECT ttl_enable(?)", (table,))
+            with self.db:
+                self.db.execute(f"INSERT INTO {table} VALUES (?, 'expires')", (key,))
+                self.db.execute("SELECT ttl_set(?,?,?)", (table,key,2))
+            stored = self.db.execute("SELECT row_id,typeof(row_id) FROM _ttl_entries WHERE table_name=?", (table,)).fetchone()
+            self.assertEqual(stored, (key,typ.lower()))
+            deadline = time.monotonic()+4
+            while time.monotonic() < deadline:
+                if not self.db.execute(f"SELECT * FROM {table}").fetchall():
+                    break
+                time.sleep(.05)
+            else:
+                self.fail(f"{typ} UUID survived expiry")
+
+    def test_numeric_text_keys(self):
+        self.db.execute("CREATE TABLE codes(id TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID")
+        self.db.execute("SELECT ttl_enable('codes')")
+        with self.db:
+            self.db.executemany("INSERT INTO codes VALUES (?)", [("001",),("1",)])
+            self.db.execute("SELECT ttl_set('codes','001',0)")
+            self.db.execute("SELECT ttl_set('codes','1',60)")
+        deadline = time.monotonic()+4
+        while time.monotonic()<deadline:
+            rows=self.db.execute("SELECT * FROM codes").fetchall()
+            if rows==[("1",)]: break
+            time.sleep(.05)
+        else: self.fail(f"numeric-looking TEXT keys conflated: {rows}")
+
+    def test_text_collation_and_key_reuse(self):
+        self.db.execute("CREATE TABLE names(id TEXT COLLATE NOCASE PRIMARY KEY NOT NULL) WITHOUT ROWID")
+        self.db.execute("SELECT ttl_enable('names')")
+        with self.db:
+            self.db.execute("INSERT INTO names VALUES ('Alice')")
+            self.db.execute("SELECT ttl_set('names','ALICE',60)")
+            self.assertEqual(self.db.execute("SELECT row_id FROM _ttl_entries WHERE table_name='names'").fetchone(),("Alice",))
+            self.db.execute("SELECT ttl_clear('names','alice')")
+            self.assertEqual(self.db.execute("SELECT count(*) FROM _ttl_entries WHERE table_name='names'").fetchone()[0],0)
+            self.db.execute("SELECT ttl_set('names','alice',0)")
+            self.db.execute("UPDATE names SET id='ALICE' WHERE id='Alice'")
+        time.sleep(.3)
+        self.assertEqual(self.db.execute("SELECT * FROM names").fetchall(),[("ALICE",)])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM _ttl_entries WHERE table_name='names'").fetchone()[0],0)
 
     def test_foreign_key_restrict(self):
         self.db.execute("PRAGMA foreign_keys=ON")

@@ -48,6 +48,30 @@ The Python code never runs a cleanup job. The native extension does that automat
 
 **This package API is proposed, not yet published.** The native extension and the demonstration below already work. The name `sqlite3ttl` is provisional.
 
+## UUID Primary Keys
+
+A TTL table can use an INTEGER, TEXT, or BLOB primary key. For example, use a compact UUID:
+
+```python
+import uuid
+
+db.execute("""
+    CREATE TABLE jobs (
+        id BLOB PRIMARY KEY NOT NULL,
+        payload TEXT
+    ) WITHOUT ROWID
+""")
+db.execute("SELECT ttl_enable('jobs')")
+
+id = uuid.uuid4().bytes
+
+with db:
+    db.execute("INSERT INTO jobs VALUES (?, ?)", (id, "temporary job"))
+    db.execute("SELECT ttl_set('jobs', ?, 60)", (id,))
+```
+
+For a textual UUID, declare `id TEXT PRIMARY KEY NOT NULL` and use `str(uuid.uuid4())`. The extension stores the actual SQLite primary-key value, including the storage class. Numeric-looking strings such as `"001"` and `"1"` remain distinct. TTL scheduling resolves the actual key using the target table's collation, and deletion or a change of key clears its expiration.
+
 ## Working Python Demo
 
 Until packaging is implemented, build the shared library and load it using Python's standard SQLite adapter. This is the same behavior with the installation steps exposed:
@@ -132,9 +156,9 @@ make CPPFLAGS=-I/opt/local/include
 make demo test PYTHON='uv run --no-project --python 3.14 python'
 ```
 
-The native prototype polls every 100 ms and deletes at most 100 rows per transaction. Time is whole Unix seconds. Implemented SQL APIs: `ttl_enable(table)`, `ttl_set(table, integer_id, integer_seconds)`, `ttl_clear(table, integer_id)`, `ttl_status()`, and `ttl_auto_register()`.
+The native prototype polls every 100 ms and deletes at most 100 rows per transaction. Time is whole Unix seconds. Implemented SQL APIs: `ttl_enable(table)`, `ttl_set(table, id, integer_seconds)`, `ttl_clear(table, id)`, `ttl_status()`, and `ttl_auto_register()`.
 
-This is soft TTL: an expired row remains visible until maintenance deletes it. The prototype supports ordinary writable file databases, a single explicit INTEGER PRIMARY KEY, pthreads, schemas without connection-specific custom functions or collations, and trusted application-managed databases. Configurable maintenance, fail-closed query admission, and distribution wheels are future work.
+This is soft TTL: an expired row remains visible until maintenance deletes it. The prototype supports ordinary writable file databases, a single explicit INTEGER, TEXT, or BLOB PRIMARY KEY, pthreads, schemas without connection-specific custom functions or collations, and trusted application-managed databases. Configurable maintenance, fail-closed query admission, and distribution wheels are future work.
 
 ## Why Not Virtual Tables?
 
@@ -157,7 +181,7 @@ Keep a separate ordinary table of scheduled expirations, managed by the extensio
 ```sql
 CREATE TABLE _ttl_entries (
     table_id INTEGER NOT NULL,
-    row_id INTEGER NOT NULL,
+    row_id BLOB NOT NULL,
     set_at INTEGER NOT NULL,
     ttl_seconds INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,
@@ -167,7 +191,9 @@ CREATE TABLE _ttl_entries (
 CREATE INDEX _ttl_due ON _ttl_entries (expires_at, table_id, row_id);
 ```
 
-A separate registry maps table IDs to registered table names and primary-key columns. Initially, require an explicitly declared INTEGER PRIMARY KEY, rather than an anonymous rowid or arbitrary composite key.
+A separate registry maps table IDs to registered table names and primary-key columns. Initially, require an explicitly declared INTEGER, TEXT, or BLOB PRIMARY KEY, rather than an anonymous rowid or arbitrary composite key.
+
+The metadata key uses BLOB affinity (no coercion) regardless of the target primary key type. Databases created by the initial integer-only prototype keep working for integer keys; for non-integer keys, create a fresh prototype database until a metadata migration is implemented.
 
 The indexed absolute deadline makes finding the next expiration cheap. The original time and TTL are useful for inspection. A later version could use a generated column for the deadline.
 
@@ -276,7 +302,7 @@ Automatic maintenance must be safe under crash recovery, concurrent writes, rest
 - [ ] Package the native extension as `sqlite3ttl` with a small Python installation/loading API and platform-specific wheels.
 
 - [x] Loadable C extension with persistent registration and expiration metadata.
-- [x] TTL for a single named integer primary key on existing tables.
+- [x] TTL for a single named integer, text, or blob primary key on existing tables.
 - [x] Transactional set, clear, and deletion metadata cleanup.
 - [x] Indexed, bounded expiration batches with ordinary SQLite deletes.
 - [ ] Automatically start one background maintenance worker per database per process, and stop it when the last participating connection is destroyed. Test registration, recursion prevention, bounded shutdown and extension lifetime.
