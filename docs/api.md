@@ -44,6 +44,16 @@ The first two govern native worker polling and batch size. The last is a
 stored application policy hint; it does not itself prevent queries. The
 Python guard accepts its own explicit policy parameters.
 
+Proposed audit settings (not implemented yet):
+
+| Setting | Default | Range |
+| --- | --- | --- |
+| audit | 0 | 0 or 1 |
+| audit_retention_seconds | 604800 | 0 (indefinite) or positive integer seconds |
+
+See [Expiration Audit Log](implementation.md#expiration-audit-log-proposed)
+for transactional semantics and retention.
+
 ### ttl_status()
 
 Return a text representation of current maintenance status. If no worker is
