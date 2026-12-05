@@ -1,5 +1,7 @@
 import pathlib
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -36,6 +38,24 @@ class TTLTests(unittest.TestCase):
                 return
             time.sleep(.05)
         self.fail(f"expected {ids}, got {actual}")
+
+    def wait_until(self, predicate, timeout=6):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            time.sleep(.05)
+        self.fail("condition was not satisfied before timeout")
+
+    def status(self):
+        return dict(part.split("=", 1) for part in self.db.execute(
+            "SELECT ttl_status()").fetchone()[0].split() if "=" in part)
+
+    def run_child(self, script):
+        # subprocess exec: do not fork and use an inherited SQLite connection.
+        subprocess.run([sys.executable, "-c", script, str(self.path)],
+                       cwd=pathlib.Path(__file__).resolve().parent, check=True,
+                       timeout=15)
 
     def test_idle_expiration(self):
         self.set(1, 1)
@@ -167,6 +187,161 @@ class TTLTests(unittest.TestCase):
         time.sleep(.3)
         self.assertEqual(self.db.execute("SELECT * FROM names").fetchall(),[("ALICE",)])
         self.assertEqual(self.db.execute("SELECT count(*) FROM _ttl_entries WHERE table_name='names'").fetchone()[0],0)
+
+    def test_recovery_after_writer_contention(self):
+        # A different connection holds the writer lock beyond the deadline.
+        self.set(1, 2)
+        blocker = sqlite3.connect(self.path, timeout=3)
+        try:
+            blocker.execute("BEGIN IMMEDIATE")
+            self.wait_until(lambda: self.status().get("last_rc") == str(sqlite3.SQLITE_BUSY))
+            self.assertEqual(blocker.execute("SELECT id FROM items ORDER BY id").fetchall(),
+                             [(1,), (2,)])
+            self.assertGreaterEqual(int(self.status()["overdue_seconds"]), 0)
+            blocker.rollback()
+        finally:
+            blocker.close()
+        self.eventually([2])
+        self.wait_until(lambda: self.status().get("last_rc") == "0")
+
+    def test_concurrent_renewal_beats_old_expiry(self):
+        self.set(1, 2)
+        other = connect(self.path)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            other.execute("SELECT ttl_set('items',1,60)")
+            # The old expiry was due while the renewal remained uncommitted.
+            # The worker must not use stale metadata selected before its lock.
+            time.sleep(2.2)
+            self.assertEqual(other.execute("SELECT id FROM items ORDER BY id").fetchall(),
+                             [(1,), (2,)])
+            other.commit()
+        finally:
+            other.close()
+        self.wait_until(lambda: self.status().get("last_rc") == "0")
+        time.sleep(.2)
+        self.eventually([1, 2])
+        self.assertGreater(self.db.execute(
+            "SELECT expires_at FROM _ttl_entries WHERE table_name='items' AND row_id=1"
+        ).fetchone()[0], time.time() + 30)
+
+    def test_crash_rolls_back_inflight_ttl_and_catches_up_committed_ttl(self):
+        self.db.close()
+        self.run_child("""
+import os, sys
+from demo import connect
+db = connect(sys.argv[1])
+db.execute("SELECT ttl_set('items', 1, 2)")
+db.execute("BEGIN IMMEDIATE")
+db.execute("INSERT INTO items VALUES (3, 'uncommitted')")
+db.execute("SELECT ttl_set('items', 2, 0)")
+os._exit(0)
+""")
+        time.sleep(2.2)
+        raw = sqlite3.connect(self.path)
+        try:
+            self.assertEqual(raw.execute("SELECT id FROM items ORDER BY id").fetchall(),
+                             [(1,), (2,)])
+            self.assertEqual(raw.execute(
+                "SELECT row_id FROM _ttl_entries WHERE table_name='items'"
+            ).fetchall(), [(1,)])
+            self.assertEqual(raw.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        finally:
+            raw.close()
+        self.db = connect(self.path)
+        self.eventually([2])
+
+    def test_process_auto_registration_and_last_close(self):
+        self.db.close()
+        self.run_child("""
+import sqlite3, subprocess, sys, time
+from demo import connect
+db = connect(sys.argv[1])
+db.execute("SELECT ttl_auto_register()")
+db.close()
+db1 = sqlite3.connect(sys.argv[1], timeout=3)
+db2 = sqlite3.connect(sys.argv[1], timeout=3)
+db1.close()
+db2.execute("SELECT ttl_set('items', 1, 0)")
+deadline = time.monotonic() + 4
+while time.monotonic() < deadline:
+    if db2.execute("SELECT id FROM items ORDER BY id").fetchall() == [(2,)]:
+        break
+    time.sleep(.05)
+else:
+    raise AssertionError("worker did not survive first connection closing")
+db2.execute("SELECT ttl_set('items', 2, 2)")
+db2.close()
+# No participating connection yet, so the worker must be stopped.
+time.sleep(2.3)
+subprocess.run([sys.executable, "-c",
+    "import sqlite3,sys; db=sqlite3.connect(sys.argv[1]); "
+    "assert db.execute('SELECT id FROM items').fetchall()==[(2,)]; db.close()",
+    sys.argv[1]], check=True, timeout=5)
+db3 = sqlite3.connect(sys.argv[1], timeout=3)
+deadline = time.monotonic() + 4
+while time.monotonic() < deadline:
+    if not db3.execute("SELECT id FROM items").fetchall():
+        break
+    time.sleep(.05)
+else:
+    raise AssertionError("automatic startup catch-up failed")
+db3.close()
+""")
+        self.db = connect(self.path)
+        self.eventually([])
+
+    def test_foreign_key_cascade_removes_child_ttl_metadata(self):
+        self.db.execute("PRAGMA foreign_keys=ON")
+        self.db.execute("CREATE TABLE child(id INTEGER PRIMARY KEY, parent INTEGER "
+                        "REFERENCES items(id) ON DELETE CASCADE)")
+        self.db.execute("SELECT ttl_enable('child')")
+        with self.db:
+            self.db.execute("INSERT INTO child VALUES (7, 1)")
+            self.db.execute("SELECT ttl_set('child',7,60)")
+            self.set(1, 0)
+        self.eventually([2])
+        self.assertEqual(self.db.execute("SELECT * FROM child").fetchall(), [])
+        self.assertEqual(self.db.execute(
+            "SELECT * FROM _ttl_entries WHERE table_name='child'").fetchall(), [])
+
+    def test_maintenance_configuration_persistence_and_validation(self):
+        self.assertEqual(self.db.execute(
+            "SELECT ttl_config('poll_interval_ms')").fetchone()[0], 100)
+        self.assertEqual(self.db.execute(
+            "SELECT ttl_config('batch_size')").fetchone()[0], 100)
+        for name, value in [("poll_interval_ms", 25), ("batch_size", 1),
+                            ("max_lag_seconds", 10)]:
+            self.assertEqual(self.db.execute(
+                "SELECT ttl_config(?,?)", (name, value)).fetchone()[0], value)
+            self.assertEqual(self.db.execute(
+                "SELECT ttl_config(?)", (name,)).fetchone()[0], value)
+        for name, value in [("poll_interval_ms", 9), ("batch_size", 0),
+                            ("max_lag_seconds", 0), ("unknown", 10),
+                            ("batch_size", "invalid")]:
+            with self.assertRaises(sqlite3.Error):
+                self.db.execute("SELECT ttl_config(?,?)", (name, value))
+        self.db.commit()
+        self.db.close()
+        self.db = connect(self.path)
+        self.assertEqual(self.db.execute("SELECT ttl_config('poll_interval_ms'), "
+                                        "ttl_config('batch_size'), "
+                                        "ttl_config('max_lag_seconds')").fetchone(),
+                         (25, 1, 10))
+        with self.db:
+            self.set(1, 0)
+            self.set(2, 0)
+        self.eventually([])
+
+    def test_close_wakes_worker_with_long_poll(self):
+        self.db.execute("SELECT ttl_config('poll_interval_ms',60000)")
+        # Give the worker time to enter its long timed wait, then close it.
+        time.sleep(.3)
+        start = time.monotonic()
+        self.db.close()
+        self.assertLess(time.monotonic() - start, 2)
+        self.db = connect(self.path)
+        self.db.execute("SELECT ttl_config('poll_interval_ms',100)")
 
     def test_foreign_key_restrict(self):
         self.db.execute("PRAGMA foreign_keys=ON")

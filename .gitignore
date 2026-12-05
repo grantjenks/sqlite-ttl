@@ -5,3 +5,7 @@ __pycache__/
 *.db-wal
 *.db-shm
 *.dSYM/
+build/
+dist/
+*.egg-info/
+.venv/

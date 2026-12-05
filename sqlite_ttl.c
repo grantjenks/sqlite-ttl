@@ -7,6 +7,8 @@ SQLITE_EXTENSION_INIT1
 #include <time.h>
 #include <limits.h>
 #include <stdint.h>
+#include <stdatomic.h>
+#include <unistd.h>
 
 #define POLL_MS 100
 #define BATCH 100
@@ -16,7 +18,8 @@ SQLITE_EXTENSION_INIT1
  "table_name TEXT NOT NULL,row_id BLOB NOT NULL,set_at INTEGER NOT NULL," \
  "ttl_seconds INTEGER NOT NULL,expires_at INTEGER NOT NULL," \
  "PRIMARY KEY(table_name,row_id));" \
- "CREATE INDEX IF NOT EXISTS main._ttl_due ON _ttl_entries(expires_at,table_name,row_id);"
+ "CREATE INDEX IF NOT EXISTS main._ttl_due ON _ttl_entries(expires_at,table_name,row_id);" \
+ "CREATE TABLE IF NOT EXISTS main._ttl_config(name TEXT PRIMARY KEY,value INTEGER NOT NULL);"
 
 typedef struct Worker Worker;
 struct Worker {
@@ -27,6 +30,7 @@ struct Worker {
     int stop, refs;
     sqlite3_int64 last_check;
     int last_rc;
+    unsigned long failures;
     Worker *next;
 };
 typedef struct {
@@ -37,6 +41,7 @@ typedef struct {
 
 static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
 static Worker *workers;
+static atomic_int owner_pid;
 static _Thread_local int internal_connection;
 /* Signature expected by sqlite3_auto_extension. */
 static int initialize(sqlite3 *db,char **err,const sqlite3_api_routines *api);
@@ -106,7 +111,21 @@ static int validate(sqlite3 *db, const char *table, const char *pk, const char *
     return rc;
 }
 
-static int sweep(sqlite3 *db) {
+/* Old prototype databases without a config table use defaults. */
+static int config_value(sqlite3 *db,const char *name,int fallback) {
+    sqlite3_stmt *s=NULL;
+    int value=fallback;
+    int rc=sqlite3_prepare_v2(db,"SELECT value FROM main._ttl_config WHERE name=?1",-1,&s,NULL);
+    if(rc==SQLITE_OK){sqlite3_bind_text(s,1,name,-1,SQLITE_TRANSIENT);rc=sqlite3_step(s);}
+    if(rc==SQLITE_ROW) {
+        sqlite3_int64 n=sqlite3_column_int64(s,0);
+        if(n>=1 && n<=INT_MAX) value=(int)n;
+    }
+    sqlite3_finalize(s);
+    return value;
+}
+
+static int sweep(sqlite3 *db,int batch) {
     int exists=has_registry(db);
     if(exists<=0) return -exists;
     /* Avoid taking the writer lock when no work is due. Recheck under the
@@ -121,7 +140,7 @@ static int sweep(sqlite3 *db) {
     rc = exec(db, "BEGIN IMMEDIATE");
     if (rc != SQLITE_OK) return rc;
     sqlite3_int64 cutoff = now();
-    for (int i=0; i<BATCH; i++) {
+    for (int i=0; i<batch; i++) {
         sqlite3_stmt *s = NULL;
         rc = sqlite3_prepare_v2(db,
           "SELECT e.table_name,e.row_id,t.pk,t.token FROM main._ttl_entries e "
@@ -175,22 +194,37 @@ static void *run_worker(void *arg) {
     Worker *w=arg;
     sqlite3 *db=NULL;
     internal_connection=1;
-    int rc=sqlite3_open_v2(w->path,&db,SQLITE_OPEN_READWRITE|SQLITE_OPEN_FULLMUTEX,NULL);
-    if (rc==SQLITE_OK) {
-        sqlite3_busy_timeout(db,100);
-        rc=exec(db,"PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON");
-    }
+    int rc=SQLITE_ERROR;
     pthread_mutex_lock(&w->lock);
     while (!w->stop) {
         pthread_mutex_unlock(&w->lock);
-        int result=rc==SQLITE_OK ? sweep(db) : rc;
+        if(!db) {
+            rc=sqlite3_open_v2(w->path,&db,SQLITE_OPEN_READWRITE|SQLITE_OPEN_FULLMUTEX,NULL);
+            if(rc==SQLITE_OK){
+                sqlite3_busy_timeout(db,100);
+                rc=exec(db,"PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON");
+            }
+            if(rc!=SQLITE_OK){sqlite3_close(db);db=NULL;}
+        }
+        int poll=rc==SQLITE_OK ? config_value(db,"poll_interval_ms",POLL_MS) : POLL_MS;
+        int batch=rc==SQLITE_OK ? config_value(db,"batch_size",BATCH) : BATCH;
+        if(poll<10 || poll>60000) poll=POLL_MS;
+        if(batch<1 || batch>10000) batch=BATCH;
+        int result=rc==SQLITE_OK ? sweep(db,batch) : rc;
         pthread_mutex_lock(&w->lock);
         w->last_rc=result;
-        if (result==SQLITE_OK) w->last_check=now();
+        if (result==SQLITE_OK) { w->last_check=now(); w->failures=0; }
+        else if(w->failures<ULONG_MAX) w->failures++;
         if (w->stop) break;
+        /* Avoid a tight error loop while keeping recovery responsive. */
+        if(result!=SQLITE_OK && poll<1000){
+            unsigned long delay=100UL << (w->failures>4?4:w->failures);
+            if(delay>(unsigned long)poll) poll=(int)delay;
+        }
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME,&ts);
-        ts.tv_nsec+=POLL_MS*1000000L;
+        ts.tv_sec+=poll/1000;
+        ts.tv_nsec+=(poll%1000)*1000000L;
         if(ts.tv_nsec>=1000000000L) { ts.tv_sec++; ts.tv_nsec-=1000000000L; }
         pthread_cond_timedwait(&w->wake,&w->lock,&ts);
     }
@@ -277,11 +311,11 @@ static void enable(sqlite3_context *ctx,int argc,sqlite3_value **v) {
         char *sql=sqlite3_mprintf(
           "INSERT INTO main._ttl_tables VALUES(%Q,%Q,%Q);"
           "CREATE TRIGGER main.\"%w_i\" AFTER INSERT ON \"%w\" BEGIN "
-          "DELETE FROM _ttl_entries WHERE table_name=%Q AND +row_id IS +new.\"%w\" COLLATE BINARY; END;"
+          "DELETE FROM _ttl_entries WHERE table_name=%Q AND row_id IS +new.\"%w\" COLLATE BINARY; END;"
           "CREATE TRIGGER main.\"%w_d\" AFTER DELETE ON \"%w\" BEGIN "
-          "DELETE FROM _ttl_entries WHERE table_name=%Q AND +row_id IS +old.\"%w\" COLLATE BINARY; END;"
+          "DELETE FROM _ttl_entries WHERE table_name=%Q AND row_id IS +old.\"%w\" COLLATE BINARY; END;"
           "CREATE TRIGGER main.\"%w_u\" AFTER UPDATE ON \"%w\" WHEN +old.\"%w\" COLLATE BINARY IS NOT +new.\"%w\" COLLATE BINARY BEGIN "
-          "DELETE FROM _ttl_entries WHERE table_name=%Q AND (+row_id IS +old.\"%w\" COLLATE BINARY OR +row_id IS +new.\"%w\" COLLATE BINARY); END;",
+          "DELETE FROM _ttl_entries WHERE table_name=%Q AND (row_id IS +old.\"%w\" COLLATE BINARY OR row_id IS +new.\"%w\" COLLATE BINARY); END;",
           table,pk,token,token,table,table,pk,token,table,table,pk,
           token,table,pk,pk,table,pk,pk);
         rc=sql ? exec(db,sql) : SQLITE_NOMEM;
@@ -350,6 +384,7 @@ static void set_ttl(sqlite3_context *ctx,int argc,sqlite3_value **v) {
         sqlite3_finalize(s); s=NULL;
     }
     sqlite3_free(pk);
+    if(rc==SQLITE_OK) rc=start(c);
     if(rc==SQLITE_OK) {
         const char *sql=argc==3 ?
           "INSERT INTO main._ttl_entries VALUES(?1,?2,?3,?4,?5) ON CONFLICT(table_name,row_id) DO UPDATE SET set_at=excluded.set_at,ttl_seconds=excluded.ttl_seconds,expires_at=excluded.expires_at" :
@@ -379,6 +414,7 @@ static void status(sqlite3_context *ctx,int argc,sqlite3_value **v) {
     pthread_mutex_lock(&w->lock);
     sqlite3_int64 last=w->last_check;
     int last_rc=w->last_rc;
+    unsigned long failures=w->failures;
     pthread_mutex_unlock(&w->lock);
     sqlite3_stmt *stmt=NULL;
     int rc=sqlite3_prepare_v2(c->db,"SELECT min(expires_at) FROM main._ttl_entries",-1,&stmt,NULL);
@@ -386,16 +422,43 @@ static void status(sqlite3_context *ctx,int argc,sqlite3_value **v) {
     char *s=NULL;
     if(rc==SQLITE_ROW) {
         if(sqlite3_column_type(stmt,0)==SQLITE_NULL)
-            s=sqlite3_mprintf("worker=running last_check=%lld last_rc=%d next_expiry=none overdue_seconds=0",(long long)last,last_rc);
+            s=sqlite3_mprintf("worker=running last_check=%lld last_rc=%d next_expiry=none overdue_seconds=0 consecutive_errors=%lu",(long long)last,last_rc,failures);
         else {
             sqlite3_int64 earliest=sqlite3_column_int64(stmt,0), t=now();
             sqlite3_int64 overdue=earliest<t ? (earliest<0 && t>INT64_MAX+earliest ? INT64_MAX : t-earliest) : 0;
-            s=sqlite3_mprintf("worker=running last_check=%lld last_rc=%d next_expiry=%lld overdue_seconds=%lld",(long long)last,last_rc,(long long)earliest,(long long)overdue);
+            s=sqlite3_mprintf("worker=running last_check=%lld last_rc=%d next_expiry=%lld overdue_seconds=%lld consecutive_errors=%lu",(long long)last,last_rc,(long long)earliest,(long long)overdue,failures);
         }
-    } else s=sqlite3_mprintf("worker=running last_check=%lld last_rc=%d metadata_rc=%d",(long long)last,last_rc,rc);
+    } else s=sqlite3_mprintf("worker=running last_check=%lld last_rc=%d metadata_rc=%d consecutive_errors=%lu",(long long)last,last_rc,rc,failures);
     sqlite3_finalize(stmt);
     if(s) sqlite3_result_text(ctx,s,-1,sqlite3_free);
     else sqlite3_result_error_nomem(ctx);
+}
+
+static void config(sqlite3_context *ctx,int argc,sqlite3_value **v) {
+    Context *c=sqlite3_user_data(ctx);
+    const char *name=(const char *)sqlite3_value_text(v[0]);
+    int fallback=0,min=1,max=0;
+    if(name && !strcmp(name,"poll_interval_ms")){fallback=POLL_MS;min=10;max=60000;}
+    else if(name && !strcmp(name,"batch_size")){fallback=BATCH;max=10000;}
+    else if(name && !strcmp(name,"max_lag_seconds")){fallback=60;max=86400;}
+    else {error(ctx,SQLITE_MISUSE,"unknown TTL configuration setting");return;}
+    if(argc==1){sqlite3_result_int(ctx,config_value(c->db,name,fallback));return;}
+    sqlite3_int64 val=sqlite3_value_int64(v[1]);
+    if(sqlite3_value_type(v[1])!=SQLITE_INTEGER || val<min || val>max){
+        error(ctx,SQLITE_RANGE,"TTL configuration value out of range");return;
+    }
+    int exists=has_registry(c->db);
+    if(exists<=0){error(ctx,SQLITE_MISUSE,"enable TTL on a table before configuring maintenance");return;}
+    int rc=exec(c->db,"CREATE TABLE IF NOT EXISTS main._ttl_config(name TEXT PRIMARY KEY,value INTEGER NOT NULL)");
+    sqlite3_stmt *s=NULL;
+    if(rc==SQLITE_OK) rc=sqlite3_prepare_v2(c->db,
+        "INSERT INTO main._ttl_config VALUES(?1,?2) ON CONFLICT(name) DO UPDATE SET value=excluded.value",-1,&s,NULL);
+    if(rc==SQLITE_OK){sqlite3_bind_text(s,1,name,-1,SQLITE_TRANSIENT);sqlite3_bind_int64(s,2,val);rc=sqlite3_step(s);}
+    sqlite3_finalize(s);
+    if(rc==SQLITE_DONE){
+        if(c->worker){pthread_mutex_lock(&c->worker->lock);pthread_cond_signal(&c->worker->wake);pthread_mutex_unlock(&c->worker->lock);}
+        sqlite3_result_int64(ctx,val);
+    } else error(ctx,rc,"could not persist TTL configuration");
 }
 
 static void auto_register(sqlite3_context *ctx,int argc,sqlite3_value **v) {
@@ -407,6 +470,12 @@ static void auto_register(sqlite3_context *ctx,int argc,sqlite3_value **v) {
 
 static int initialize(sqlite3 *db,char **err,const sqlite3_api_routines *api) {
     if(internal_connection) return SQLITE_OK;
+    int pid=(int)getpid(), expected=0;
+    atomic_compare_exchange_strong(&owner_pid,&expected,pid);
+    if(atomic_load(&owner_pid)!=pid) {
+        if(err) *err=api->mprintf("sqlite3ttl: forked process must exec or use spawn before opening SQLite connections");
+        return SQLITE_MISUSE;
+    }
     pthread_mutex_lock(&registry_lock);
     if (sqlite3_api && sqlite3_api != api) {
         pthread_mutex_unlock(&registry_lock);
@@ -419,7 +488,7 @@ static int initialize(sqlite3 *db,char **err,const sqlite3_api_routines *api) {
     c->db=db;c->refs=1;
     const struct {const char *name; int n; void (*fn)(sqlite3_context*,int,sqlite3_value**);} funcs[]={
       {"ttl_enable",1,enable},{"ttl_set",3,set_ttl},{"ttl_clear",2,set_ttl},{"ttl_status",0,status},
-      {"ttl_auto_register",0,auto_register}
+      {"ttl_auto_register",0,auto_register},{"ttl_config",1,config},{"ttl_config",2,config}
     };
     int rc=SQLITE_OK;
     size_t registered=0;

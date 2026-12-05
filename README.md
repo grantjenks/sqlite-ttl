@@ -6,14 +6,14 @@ SQLite is an excellent embedded database. I'd like to be able to take any existi
 
 The idea is to make expiration work more like auto-vacuum: configure it once and let maintenance happen automatically.
 
-**Status:** Working native C prototype. The demo and integration tests use Python's standard SQLite adapter; expiration itself is entirely native. The remaining design sections describe intended future behavior, not a promise that every proposed API exists.
+**Status:** v0.1.0 beta. Native C maintenance, Python installation helpers, a guarded connection and a standalone maintenance command. The extension is not intended for production-critical data or hard security deadlines yet.
 
 ## Quickstart
 
-The intended Python experience is to install a package containing the native SQLite extension:
+Install the beta package containing the native SQLite extension:
 
 ```sh
-pip install sqlite3ttl
+pip install --pre sqlite3ttl
 ```
 
 Then register the extension once in the Python process:
@@ -46,7 +46,7 @@ db.close()
 
 The Python code never runs a cleanup job. The native extension does that automatically, even while Python sleeps. There is no replacement SQLite adapter and no changes to ordinary SQL queries.
 
-**This package API is proposed, not yet published.** The native extension and the demonstration below already work. The name `sqlite3ttl` is provisional.
+The first release is a beta (PEP 440 version `0.1.0b0`). If the PyPI upload is still pending, download a wheel or source distribution from the [GitHub release](https://github.com/grantjenks/sqlite-ttl/releases).
 
 ## UUID Primary Keys
 
@@ -74,7 +74,7 @@ For a textual UUID, declare `id TEXT PRIMARY KEY NOT NULL` and use `str(uuid.uui
 
 ## Working Python Demo
 
-Until packaging is implemented, build the shared library and load it using Python's standard SQLite adapter. This is the same behavior with the installation steps exposed:
+You can also build the shared library and load it directly using Python's standard SQLite adapter. This is the same behavior with the installation steps exposed:
 
 ```python
 import sqlite3
@@ -127,7 +127,7 @@ See [demo.py](demo.py) for the tested demonstration, which also verifies shutdow
 
 I'd like `sqlite3ttl` to be primarily distributed as a Python package, while keeping the extension itself usable independently of Python.
 
-The package should:
+The package:
 
 - Ship precompiled native SQLite loadable extensions in platform-specific wheels, initially Linux and macOS.
 - Build the extension from C when installing from source.
@@ -135,7 +135,7 @@ The package should:
 - Offer `sqlite3ttl.install()` to register the native extension once for all future connections opened by the standard `sqlite3` module. Internally, it can load the bundled library on a temporary bootstrap connection, invoke `ttl_auto_register()`, then close that connection.
 - Offer `sqlite3ttl.load(connection)` for applications that want to enable TTL on an existing connection without process-wide registration.
 - Keep loading explicit rather than silently modifying process-wide SQLite behavior on import. An import alone can expose the helpers; one call to `install()` opts in automatically for future connections.
-- Restore the previous extension-loading policy when possible (or explicitly document that loading is disabled afterward). Report a clear error if the installed adapter does not support native extension loading.
+- Disable native extension loading after loading the bundled library (the Python adapter has no getter for the previous policy). Report a clear error if the installed adapter does not support native extension loading.
 
 No Python thread, Python callbacks, monkey-patching, or custom connection wrapper should be necessary for ordinary maintenance. The Python package is a small distribution and initialization layer, not the implementation. The native extension should use SQLite's extension API rather than linking a second copy of SQLite into the application.
 
@@ -152,13 +152,13 @@ make test
 On macOS, the SDK SQLite header disables extension loading. Use upstream SQLite development headers and a Python build that supports SQLite extensions. Tested on Apple Silicon with MacPorts headers and CPython 3.14 managed by uv:
 
 ```sh
-make CPPFLAGS=-I/opt/local/include
+make CPPFLAGS=-Ivendor
 make demo test PYTHON='uv run --no-project --python 3.14 python'
 ```
 
-The native prototype polls every 100 ms and deletes at most 100 rows per transaction. Time is whole Unix seconds. Implemented SQL APIs: `ttl_enable(table)`, `ttl_set(table, id, integer_seconds)`, `ttl_clear(table, id)`, `ttl_status()`, and `ttl_auto_register()`.
+The beta polls every 100 ms and deletes at most 100 rows per transaction by default; both are configurable. Time is whole Unix seconds. Implemented SQL APIs: `ttl_enable(table)`, `ttl_set(table, id, integer_seconds)`, `ttl_clear(table, id)`, `ttl_status()`, `ttl_auto_register()`, and `ttl_config(name[, value])`.
 
-This is soft TTL: an expired row remains visible until maintenance deletes it. The prototype supports ordinary writable file databases, a single explicit INTEGER, TEXT, or BLOB PRIMARY KEY, pthreads, schemas without connection-specific custom functions or collations, and trusted application-managed databases. Configurable maintenance, fail-closed query admission, and distribution wheels are future work.
+This is soft TTL: an expired row remains visible until maintenance deletes it. The beta supports ordinary writable file databases, a single explicit INTEGER, TEXT, or BLOB PRIMARY KEY, pthreads, schemas without connection-specific custom functions or collations, and trusted application-managed databases. Python ≥3.9 with SQLite ≥3.31 and extension loading enabled is required. macOS and Linux are the initial targets. Do not fork after loading the extension; use spawn or exec and fresh connections in the child. Do not rename or replace a live database file, and configure TTL before opening multiple participating connections. Connection-specific custom functions and collations are not supported. An expired row blocked by a constraint or trigger retains its deadline and may delay later expirations; health status reports the failure.
 
 ## Why Not Virtual Tables?
 
@@ -205,7 +205,7 @@ Maintenance is the interesting part of the project. I'd like to make it difficul
 
 ### A Background Worker
 
-The extension automatically starts a worker thread inside the application process, using its own SQLite connection to the same database file. It reads the earliest deadline from the expiration index and sleeps until that deadline (with a bounded polling interval to discover changes from other connections).
+The extension automatically starts a worker thread inside the application process, using its own SQLite connection to the same database file. It checks the indexed expiration queue on a configurable interval without taking the write lock when nothing is due.
 
 When there are due rows, it runs a small write transaction:
 
@@ -259,33 +259,59 @@ A heartbeat alone is insufficient. A worker could be checking the database every
 
 ### Maintenance Policies
 
-Proposed configuration:
+The following native settings are persisted per database after registering a TTL table:
 
 ```sql
-SELECT ttl_config('poll_interval_ms', 1000);
-SELECT ttl_config('batch_size', 1000);
+SELECT ttl_config('poll_interval_ms', 100);
+SELECT ttl_config('batch_size', 100);
 SELECT ttl_config('max_lag_seconds', 60);
-SELECT ttl_config('on_stale', 'error');
 SELECT ttl_status();
 ```
 
-Possible policies:
+The first two govern worker polling and batch size. The third is a stored application policy hint (the optional Python guard uses its own explicit settings). Status reports the last successful maintenance check, last SQLite result code, earliest expiry, overdue age and consecutive errors.
 
-- **Continue:** Keep serving queries and report overdue maintenance.
-- **Wait:** Request catch-up before admitting queries; impose a timeout and return an error if maintenance cannot catch up.
-- **Error:** Reject new queries to protected tables when their known maintenance state is stale, or an outstanding expiry is beyond the configured lag budget.
+Ordinary SQLite queries continue regardless of maintenance health. To opt into fail-closed query admission, use the guard:
 
-I would prefer a clear failure over an indefinite wait. Allow diagnostic and repair operations to proceed even when application queries are rejected.
+```python
+from sqlite3ttl.guard import guarded_connect, TTLUnavailableError
+
+db = guarded_connect(
+    "example.db",
+    max_lag_seconds=60,
+    max_check_age_seconds=5,
+    on_stale="error",  # or "wait"
+)
+try:
+    rows = db.execute("SELECT * FROM sessions").fetchall()
+except TTLUnavailableError:
+    # Handle stale or failed maintenance explicitly.
+    raise
+finally:
+    db.close()
+```
+
+Use a configured database. The guard checks before connection/cursor execute, executemany and executescript (once per script). Wait mode has a bounded timeout and will not wait while a transaction holds locks. Commit, rollback, and close remain available. An ordinary connection can be used for diagnostics or repairs.
 
 ### Where To Enforce the Policy
 
 SQLite's [authorizer](https://sqlite.org/c3ref/set_authorizer.html) can reject access during statement preparation. This is worth investigating for a best-effort extension-only guard, but it is not sufficient for reliable enforcement: already-prepared statements may execute again without authorization, callbacks must not perform SQL on the invoking connection, and an application can open the database without loading the extension.
 
-For stronger enforcement, provide a small connection wrapper that checks maintenance health before executing or reusing prepared statements, and before admitting a new transaction. It can wait for the worker outside transactions or fail with a specific error. It must not wait for a worker while holding a lock the worker needs.
+For stronger enforcement, use the optional connection wrapper that checks maintenance health before executing or reusing prepared statements, and before admitting a new transaction. It can wait for the worker outside transactions or fail with a specific error. It must not wait for a worker while holding a lock the worker needs.
 
 A wrapper protects only clients using it. Long-running queries and read transactions can retain older SQLite snapshots after cleanup commits; a strict lag policy would also need to bound or reject stale snapshots and long-running operations. Do not claim hard TTL or a global availability guarantee.
 
-The first version should prioritize automatic maintenance and honest status reporting. A guarded connection API can follow, with its limitations explicitly documented.
+The beta guard implements this cooperating-client admission check, not hard TTL or a security boundary.
+
+## Standalone Maintenance
+
+To keep the native worker running even when no other application has the database open:
+
+```sh
+sqlite3ttl example.db
+# Or: python -m sqlite3ttl example.db
+```
+
+The command accepts one or more existing configured databases, reports maintenance errors, and stops cleanly on SIGINT/SIGTERM. The process only holds SQLite connections; expiry is still performed by C.
 
 ## Row Identity and Schema Changes
 
@@ -297,22 +323,26 @@ Table registration should persist a stable identity and validate the schema. A d
 
 Automatic maintenance must be safe under crash recovery, concurrent writes, restore from backup, clock changes, expired-row renewal, and disk-full or read-only errors. Physical deletion is separate from reclaiming file space; SQLite's normal vacuum options continue to work.
 
-## First Version
+## Beta Checklist
 
-- [ ] Package the native extension as `sqlite3ttl` with a small Python installation/loading API and platform-specific wheels.
+- [x] Python package, source distribution, native platform wheel and installation/loading helpers.
+- [x] Native C extension with persistent metadata, INTEGER/TEXT/BLOB keys and transactional set/clear.
+- [x] Indexed, bounded expiration batches and automatic worker lifecycle.
+- [x] Startup catch-up, clean shutdown, contention handling and retry.
+- [x] Maintenance configuration, last check, last error, next expiry and overdue age.
+- [x] Integration coverage for crash/rollback, concurrent renewal, replacement/key reuse, schema changes, foreign keys, worker failure and recovery.
+- [x] Benchmark ordinary reads, scheduled writes and expiration throughput.
+- [x] Optional fail-closed connection guard and standalone maintenance command.
 
-- [x] Loadable C extension with persistent registration and expiration metadata.
-- [x] TTL for a single named integer, text, or blob primary key on existing tables.
-- [x] Transactional set, clear, and deletion metadata cleanup.
-- [x] Indexed, bounded expiration batches with ordinary SQLite deletes.
-- [ ] Automatically start one background maintenance worker per database per process, and stop it when the last participating connection is destroyed. Test registration, recursion prevention, bounded shutdown and extension lifetime.
-- [ ] Startup catch-up, clean shutdown, contention handling and recovery.
-- [ ] Expose maintenance status, next expiry, backlog age and last error.
-- [ ] Test crash/rollback, concurrent renewal, replacement and key reuse, schema changes, constraints, and worker failure.
-- [ ] Benchmark ordinary reads, scheduled writes, and expiration throughput.
-- [ ] Explore a fail-closed connection wrapper and a standalone maintenance executable.
+## Benchmark
 
-The main success criterion: I can add TTL to an existing SQLite table without changing how I query it or having to remember to clean it up. If maintenance stops working, I can find out quickly and, if desired, refuse to serve more queries.
+Run `python benchmark.py --rows 2000 --reads 100000` against a built extension. An initial Apple Silicon/macOS run (CPython 3.14, SQLite 3.50.4) measured roughly 741k ordinary indexed reads/s and 737k TTL-table reads/s, 59k scheduled expirations/s and 899 automatic expirations/s with the default batch size and polling interval. These are preliminary local measurements, not cross-platform guarantees. Ordinary queries incur no TTL predicate or join; registration adds write-side trigger and metadata overhead.
+
+The main success criterion: add TTL to an existing SQLite table without changing how it is queried or having to remember cleanup. If maintenance stops working, inspect status or choose guarded query admission.
+
+## License
+
+Apache-2.0. Vendored SQLite headers retain their upstream public-domain notices.
 
 ## Related Work
 

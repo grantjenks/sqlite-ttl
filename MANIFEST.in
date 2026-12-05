@@ -1,0 +1,11 @@
+include sqlite_ttl.c
+include README.md
+include Makefile
+include demo.py
+include benchmark.py
+include test_ttl.py
+include test_guard.py
+include test_packaging.py
+recursive-include vendor *.h *.md
+global-exclude *.dylib *.so
+include LICENSE
