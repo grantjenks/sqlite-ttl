@@ -59,6 +59,94 @@ class TTLTests(unittest.TestCase):
                        cwd=pathlib.Path(__file__).resolve().parent, check=True,
                        timeout=15)
 
+    def test_lookup_semantics(self):
+        def lookup(key):
+            return self.db.execute(
+                "SELECT ttl_is_alive('items',?), ttl_expires_at('items',?)",
+                (key, key)).fetchone()
+
+        self.assertEqual(lookup(1), (1, None))
+        self.assertEqual(lookup(999), (0, None))
+        self.db.execute("BEGIN")
+        self.set(1, 60)
+        future = self.db.execute("SELECT expires_at FROM _ttl_entries").fetchone()[0]
+        self.assertEqual(lookup(1), (1, future))
+        self.set(1, 0)
+        due = self.db.execute("SELECT expires_at FROM _ttl_entries").fetchone()[0]
+        self.assertEqual(lookup(1), (0, due))
+        self.assertEqual(self.db.execute(
+            "SELECT count(*) FROM items WHERE id=1").fetchone()[0], 1)
+        self.assertEqual(self.db.execute(
+            "SELECT id FROM items WHERE ttl_is_alive('items',id)").fetchall(), [(2,)])
+        self.db.execute("UPDATE items SET value='updated' WHERE ttl_is_alive('items',id)")
+        self.assertEqual(self.db.execute(
+            "SELECT value FROM items WHERE id=2").fetchone()[0], "updated")
+        self.db.execute("SELECT ttl_clear('items',1)")
+        self.assertEqual(lookup(1), (1, None))
+        self.set(1, -1)
+        self.assertEqual(lookup(1)[0], 0)
+        self.db.rollback()
+        self.assertEqual(lookup(1), (1, None))
+        self.db.execute("SELECT ttl_set('items',1,0)")
+        self.eventually([2])
+        self.assertEqual(lookup(1), (0, None))
+
+    def test_lookup_validates_identity_and_key_type(self):
+        db = self.db
+        db.execute("CREATE TABLE txt(id TEXT PRIMARY KEY COLLATE NOCASE)")
+        db.execute("SELECT ttl_enable('txt')")
+        db.execute("CREATE TABLE blobs(id BLOB PRIMARY KEY)")
+        db.execute("SELECT ttl_enable('blobs')")
+        with db:
+            db.execute("INSERT INTO txt VALUES ('001'),('1'),('Alpha')")
+            db.execute("INSERT INTO blobs VALUES (?)", (b'123',))
+            db.execute("SELECT ttl_set('txt','001',60)")
+            db.execute("SELECT ttl_set('txt','alpha',60)")
+            db.execute("SELECT ttl_set('blobs',?,60)", (b'123',))
+        self.assertIsNotNone(db.execute(
+            "SELECT ttl_expires_at('txt','001')").fetchone()[0])
+        self.assertIsNone(db.execute(
+            "SELECT ttl_expires_at('txt',1)").fetchone()[0])
+        self.assertIsNotNone(db.execute(
+            "SELECT ttl_expires_at('txt','ALPHA')").fetchone()[0])
+        self.assertEqual(db.execute(
+            "SELECT ttl_is_alive('blobs',?), ttl_is_alive('blobs','123')",
+            (b'123',)).fetchone(), (1, 0))
+        self.assertIsNotNone(db.execute(
+            "SELECT ttl_expires_at('blobs',?)", (b'123',)).fetchone()[0])
+        db.execute("CREATE TABLE unregistered(id INTEGER PRIMARY KEY)")
+        for sql in ("SELECT ttl_is_alive('unregistered',1)",
+                    "SELECT ttl_expires_at('items',NULL)",
+                    "SELECT ttl_is_alive('items',1.0)"):
+            with self.assertRaises(sqlite3.Error):
+                db.execute(sql)
+        db.execute("DROP TABLE txt")
+        db.execute("CREATE TABLE txt(id TEXT PRIMARY KEY)")
+        for fn in ("ttl_is_alive", "ttl_expires_at"):
+            with self.assertRaises(sqlite3.Error):
+                db.execute(f"SELECT {fn}('txt','001')")
+
+    def test_lookup_readonly_snapshot(self):
+        # A read-only connection has no worker but retains TTL metadata and
+        # row data in its own read transaction, regardless of current writes.
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.set(1, 60)
+        read = sqlite3.connect(self.path.as_uri()+"?mode=ro", uri=True)
+        read.enable_load_extension(True)
+        from demo import EXTENSION
+        read.load_extension(str(EXTENSION))
+        try:
+            read.execute("BEGIN")
+            old = read.execute("SELECT ttl_expires_at('items',1)").fetchone()[0]
+            self.db.execute("SELECT ttl_clear('items',1)")
+            self.assertEqual(read.execute(
+                "SELECT ttl_expires_at('items',1)").fetchone()[0], old)
+            read.rollback()
+            self.assertEqual(read.execute(
+                "SELECT ttl_expires_at('items',1)").fetchone()[0],None)
+        finally:
+            read.close()
+
     def test_schema_validation_and_acceptance(self):
         self.assertEqual(json.loads(self.db.execute("SELECT ttl_validate()").fetchone()[0]), [])
         self.db.execute("ALTER TABLE items ADD COLUMN extra TEXT")

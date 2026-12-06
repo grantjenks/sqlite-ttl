@@ -5,8 +5,8 @@ import sqlite3
 import sys
 import threading
 
-__version__ = "0.3.0"
-__all__ = ["install", "load"]
+__version__ = "0.4.0"
+__all__ = ["install", "load", "is_alive", "expires_at"]
 
 _install_lock = threading.Lock()
 _installed = False
@@ -71,3 +71,22 @@ def install() -> None:
         finally:
             connection.close()
         _installed = True
+
+def _lookup(db, statement, table, id):
+    cursor = db.cursor()
+    try:
+        cursor.row_factory = None
+        cursor.execute(statement, (table, id))
+        return cursor.fetchone()[0]
+    finally:
+        cursor.close()
+
+
+def is_alive(db, table, id):
+    """Return whether a registered row exists and has not expired."""
+    return bool(_lookup(db, "SELECT ttl_is_alive(?, ?)", table, id))
+
+
+def expires_at(db, table, id):
+    """Return the row's Unix expiration time, or None if missing or unscheduled."""
+    return _lookup(db, "SELECT ttl_expires_at(?, ?)", table, id)

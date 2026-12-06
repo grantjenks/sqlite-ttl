@@ -30,7 +30,7 @@ from django.db import connections, models, transaction
 from django.db.migrations.state import ProjectState
 from django.db.models.signals import pre_delete, post_delete
 from unittest.mock import patch
-from sqlite3ttl.django import set_ttl, clear_ttl
+from sqlite3ttl.django import set_ttl, clear_ttl, is_alive, expires_at
 from sqlite3ttl.django.migrations import EnableTTL
 
 
@@ -112,6 +112,15 @@ class DjangoTests(unittest.TestCase):
                 char = CharJob.objects.using(alias).create(id="001", data="temporary")
                 CharJob.objects.using(alias).create(id="1", data="permanent")
                 with db.cursor() as cur:
+                    self.assertTrue(is_alive(job))
+                    self.assertIsNone(expires_at(job))
+                    self.assertEqual(set_ttl(job, 0), 1)
+                    self.assertFalse(is_alive(job))
+                    self.assertIsInstance(expires_at(job), int)
+                    self.assertTrue(UUIDJob.objects.using(alias).filter(pk=key).exists())
+                    self.assertEqual(set_ttl(job, 60), 1)
+                    self.assertTrue(is_alive(job))
+                    self.assertIsInstance(expires_at(job), int)
                     self.assertEqual(set_ttl(job, 2), 1)
                     self.assertEqual(set_ttl(char, 2), 1)
                     self.assertEqual(clear_ttl(char), 1)
@@ -132,11 +141,19 @@ class DjangoTests(unittest.TestCase):
                 time.sleep(.05)
             else:
                 self.fail("Django rows did not expire")
+            self.assertFalse(is_alive(job))
+            self.assertIsNone(expires_at(job))
+            self.assertFalse(is_alive(char))
+            self.assertIsNone(expires_at(char))
             self.assertTrue(CharJob.objects.using(alias).filter(pk="1").exists())
             with self.assertRaises(ValueError):
                 set_ttl(UUIDJob(), 60)
             with self.assertRaises(ValueError):
                 clear_ttl(CharJob(pk="unsaved"))
+            with self.assertRaises(ValueError):
+                is_alive(UUIDJob())
+            with self.assertRaises(ValueError):
+                expires_at(CharJob(pk="unsaved"))
             with db.cursor() as cur:
                 # A rolled-back scheduling operation leaves no deadline.
                 permanent = CharJob.objects.using(alias).get(pk="1")

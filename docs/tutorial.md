@@ -115,7 +115,23 @@ db.execute("SELECT ttl_clear('jobs', ?)", (1,))
 The row may already have been removed if renewal occurs after its expiration.
 Use transactions and handle that case in the application.
 
-### UUID Primary Keys
+#### Check Expiration
+
+Maintenance deletes rows asynchronously. For a point-in-time check of a
+particular row, use the same primary key as when scheduling expiration:
+
+```python
+sqlite3ttl.is_alive(db, 'jobs', 1)  # True or False
+sqlite3ttl.expires_at(db, 'jobs', 1)  # Unix seconds or None
+```
+
+The corresponding SQL functions are `ttl_is_alive('jobs', 1)` and
+`ttl_expires_at('jobs', 1)`. An expired row is not alive even if it is still
+visible to a normal query. The latter function returns None both for
+missing rows and rows with no expiration. Both observe the current
+connection's snapshot and do not change or delete anything.
+
+## UUID Primary Keys
 
 In addition to integer keys, a table can use text or binary keys. UUIDs work
 nicely as 16-byte blobs:

@@ -36,3 +36,19 @@ def clear_ttl(instance, using=None):
     with db.cursor() as cursor:
         cursor.execute("SELECT ttl_clear(%s, %s)", [table, key])
         return cursor.fetchone()[0]
+
+
+def is_alive(instance, using=None):
+    """Return whether the saved instance still exists and has not expired."""
+    db, table, key = _instance_key(instance, using)
+    with db.cursor() as cursor:
+        cursor.execute("SELECT ttl_is_alive(%s, %s)", [table, key])
+        return bool(cursor.fetchone()[0])
+
+
+def expires_at(instance, using=None):
+    """Return the instance's Unix expiration time, or None."""
+    db, table, key = _instance_key(instance, using)
+    with db.cursor() as cursor:
+        cursor.execute("SELECT ttl_expires_at(%s, %s)", [table, key])
+        return cursor.fetchone()[0]

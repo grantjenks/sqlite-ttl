@@ -59,11 +59,15 @@ Use the function-based API without a model base class or custom manager:
 
 ```python
 from django.db import transaction
-from sqlite3ttl.django import set_ttl, clear_ttl
+from sqlite3ttl.django import set_ttl, clear_ttl, is_alive, expires_at
 
 with transaction.atomic():
     job = Job.objects.create(payload='temporary')
     set_ttl(job, 60)
+
+# Check whether the row exists and has not expired:
+is_alive(job)
+expires_at(job)  # Unix seconds, or None
 
 # Renew the expiration:
 set_ttl(job, 120)
@@ -76,7 +80,9 @@ The functions use the saved instance's database alias (or an explicit
 `using=` argument), model table name, and primary-key preparation through
 the ORM. Unsaved instances and composite primary keys are rejected. All SQL executes on the existing Django
 connection so the TTL follows the enclosing transaction. No `on_commit`
-callback is needed.
+callback is needed. The read helpers check the database by primary key,
+not the in-memory model instance. They return a Boolean and an integer
+Unix timestamp (or None), respectively.
 
 A convenience manager or abstract model could be added later, for example
 `Job.objects.create_with_ttl(ttl=60, payload='temporary')`. But a model

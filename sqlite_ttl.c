@@ -630,6 +630,102 @@ static void set_ttl(sqlite3_context *ctx,int argc,sqlite3_value **v) {
     }
 }
 
+/* Keep the registration cursor active throughout the lookup: this pins
+   one SQLite read snapshot even when the caller is in autocommit mode.
+   No savepoint, write transaction or worker activity is needed to read TTL. */
+static void read_ttl(sqlite3_context *ctx,sqlite3_value **v,int alive) {
+    Context *c=sqlite3_user_data(ctx);
+    sqlite3 *db=c->db;
+    const char *table=(const char *)sqlite3_value_text(v[0]);
+    int keytype=sqlite3_value_type(v[1]);
+    if(!table || (keytype!=SQLITE_INTEGER && keytype!=SQLITE_TEXT && keytype!=SQLITE_BLOB)) {
+        error(ctx,SQLITE_MISMATCH,"expected table and INTEGER/TEXT/BLOB key");
+        return;
+    }
+
+    sqlite3_stmt *registration=NULL,*row=NULL,*deadline=NULL,*type=NULL;
+    int rc=sqlite3_prepare_v2(db,
+        "SELECT pk,token FROM main._ttl_tables WHERE name=?1",-1,&registration,NULL);
+    if(rc==SQLITE_OK) rc=sqlite3_bind_text(registration,1,table,-1,SQLITE_TRANSIENT);
+    if(rc==SQLITE_OK) rc=sqlite3_step(registration);
+    if(rc==SQLITE_DONE) rc=SQLITE_NOTFOUND;
+    if(rc!=SQLITE_ROW) goto done;
+    const char *pk=(const char *)sqlite3_column_text(registration,0);
+    const char *token=(const char *)sqlite3_column_text(registration,1);
+    rc=pk && token ? validate(db,table,pk,token) : SQLITE_SCHEMA;
+    if(rc!=SQLITE_OK) goto done;
+
+    /* Find the exact stored key, using the table's affinity and collation.
+       Metadata compares the stored key by binary identity, not the spelling
+       or storage class of the argument. */
+    char *sql=sqlite3_mprintf("SELECT \"%w\" FROM main.\"%w\" WHERE \"%w\"=?1",pk,table,pk);
+    rc=sql ? sqlite3_prepare_v2(db,sql,-1,&row,NULL) : SQLITE_NOMEM;
+    sqlite3_free(sql);
+    if(rc==SQLITE_OK) rc=sqlite3_bind_value(row,1,v[1]);
+    if(rc==SQLITE_OK) rc=sqlite3_step(row);
+    if(rc==SQLITE_DONE) {
+        if(alive) sqlite3_result_int(ctx,0);
+        else sqlite3_result_null(ctx);
+        rc=SQLITE_OK;
+        goto done;
+    }
+    if(rc!=SQLITE_ROW) goto done;
+    int stored_type=sqlite3_column_type(row,0);
+    if(stored_type!=SQLITE_INTEGER && stored_type!=SQLITE_TEXT && stored_type!=SQLITE_BLOB) {
+        rc=SQLITE_MISMATCH;
+        goto done;
+    }
+    /* Older prototype metadata had INTEGER affinity. A text/blob key
+       cannot safely be looked up in that schema. */
+    if(stored_type!=SQLITE_INTEGER) {
+        rc=sqlite3_prepare_v2(db,
+            "SELECT type FROM pragma_table_info('_ttl_entries','main') WHERE name='row_id'",
+            -1,&type,NULL);
+        if(rc==SQLITE_OK) rc=sqlite3_step(type);
+        if(rc==SQLITE_ROW) {
+            const char *declared=(const char *)sqlite3_column_text(type,0);
+            rc=declared && !sqlite3_stricmp(declared,"BLOB") ? SQLITE_OK : SQLITE_MISMATCH;
+        } else if(rc==SQLITE_DONE) rc=SQLITE_SCHEMA;
+        if(rc!=SQLITE_OK) goto done;
+    }
+
+    rc=sqlite3_prepare_v2(db,
+        "SELECT expires_at FROM main._ttl_entries WHERE table_name=?1 AND row_id IS ?2 COLLATE BINARY",
+        -1,&deadline,NULL);
+    if(rc==SQLITE_OK) rc=sqlite3_bind_text(deadline,1,table,-1,SQLITE_TRANSIENT);
+    if(rc==SQLITE_OK) rc=sqlite3_bind_value(deadline,2,sqlite3_column_value(row,0));
+    if(rc==SQLITE_OK) rc=sqlite3_step(deadline);
+    if(rc==SQLITE_DONE) {
+        if(alive) sqlite3_result_int(ctx,1);
+        else sqlite3_result_null(ctx);
+        rc=SQLITE_OK;
+    } else if(rc==SQLITE_ROW) {
+        if(sqlite3_column_type(deadline,0)!=SQLITE_INTEGER) rc=SQLITE_MISMATCH;
+        else {
+            sqlite3_int64 expires_at=sqlite3_column_int64(deadline,0);
+            if(alive) sqlite3_result_int(ctx,expires_at>now());
+            else sqlite3_result_int64(ctx,expires_at);
+            rc=SQLITE_OK;
+        }
+    }
+done:
+    sqlite3_finalize(deadline);
+    sqlite3_finalize(type);
+    sqlite3_finalize(row);
+    sqlite3_finalize(registration);
+    if(rc!=SQLITE_OK) error(ctx,rc,"TTL lookup failed: check registration, key type and metadata schema");
+}
+
+static void is_alive(sqlite3_context *ctx,int argc,sqlite3_value **v) {
+    (void)argc;
+    read_ttl(ctx,v,1);
+}
+
+static void expires_at(sqlite3_context *ctx,int argc,sqlite3_value **v) {
+    (void)argc;
+    read_ttl(ctx,v,0);
+}
+
 static void status(sqlite3_context *ctx,int argc,sqlite3_value **v) {
     (void)argc;(void)v;
     Context *c=sqlite3_user_data(ctx);
@@ -715,7 +811,7 @@ static int initialize(sqlite3 *db,char **err,const sqlite3_api_routines *api) {
     Context *c=calloc(1,sizeof(*c)); if(!c) return SQLITE_NOMEM;
     c->db=db;c->refs=1;
     const struct {const char *name; int n; void (*fn)(sqlite3_context*,int,sqlite3_value**);} funcs[]={
-      {"ttl_enable",1,enable},{"ttl_set",3,set_ttl},{"ttl_clear",2,set_ttl},{"ttl_status",0,status},
+      {"ttl_enable",1,enable},{"ttl_set",3,set_ttl},{"ttl_clear",2,set_ttl},{"ttl_is_alive",2,is_alive},{"ttl_expires_at",2,expires_at},{"ttl_status",0,status},
       {"ttl_validate",0,validate_all},{"ttl_accept_schema",1,accept_schema},{"ttl_auto_register",0,auto_register},{"ttl_config",1,config},{"ttl_config",2,config}
     };
     int rc=SQLITE_OK;

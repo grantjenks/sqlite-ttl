@@ -86,7 +86,11 @@ pip install sqlite3ttl
 ...
 >>> db.execute('SELECT * FROM sessions').fetchall()
 [(1, 'temporary')]
+>>> sqlite3ttl.is_alive(db, "sessions", 1)
+True
 >>> time.sleep(6)
+>>> sqlite3ttl.is_alive(db, "sessions", 1)
+False
 >>> db.execute('SELECT * FROM sessions').fetchall()
 []
 >>> db.close()

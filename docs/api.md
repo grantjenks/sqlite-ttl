@@ -28,6 +28,28 @@ time. Returns 1 on success.
 Remove a scheduled expiration from a registered row. Returns 1 on success.
 Clearing a deadline does not remove the row.
 
+### ttl_is_alive(table, id)
+
+Return 1 if the row exists in the current SQLite snapshot and either has no
+expiration or its expiration is strictly later than the current Unix time.
+Return 0 for a missing row or a deadline at or before the current time,
+even if maintenance has not yet deleted the expired row.
+
+### ttl_expires_at(table, id)
+
+Return the expiration deadline in whole Unix seconds, including deadlines
+that have already passed but whose rows remain. Return NULL for a missing
+row or a row without a deadline. Use `ttl_is_alive` to distinguish those
+cases when necessary.
+
+Both functions require a valid TTL registration, support the same key
+types and comparison semantics as `ttl_set`, and observe the caller's
+transaction snapshot. Neither modifies metadata, starts maintenance, nor
+deletes rows. They also work on read-only connections. Time is evaluated
+against the wall clock at each call, not the transaction's start time.
+These are point-in-time checks, not a guarantee that a row will remain
+alive for any subsequent operation.
+
 ### ttl_config(name[, value])
 
 Get or set a persisted maintenance configuration. The two-argument form
@@ -111,6 +133,16 @@ extension loading is temporarily enabled and then disabled, including on
 loading errors. Requires an SQLite adapter with extension loading enabled.
 
 Both functions return None.
+
+### sqlite3ttl.is_alive(db, table, id)
+
+Return a Boolean using `ttl_is_alive(table, id)` on the supplied connection.
+
+### sqlite3ttl.expires_at(db, table, id)
+
+Return an integer Unix timestamp or None using `ttl_expires_at(table, id)`
+on the supplied connection. Neither function opens a second connection or
+commits the caller's transaction.
 
 ## Guarded Connections
 
