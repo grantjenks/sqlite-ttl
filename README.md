@@ -100,7 +100,7 @@ The Python bindings register the C extension with SQLite. The same standard
 `sqlite3` connection is used for the rest of the application. There are no
 Python cleanup threads or additional runtime dependencies.
 
-The bindings require Python 3.11 or newer, SQLite 3.31 or newer, and an
+The bindings require Python 3.9 or newer, SQLite 3.31 or newer, and an
 adapter compiled with extension loading enabled. We test CPython 3.11
 through 3.15 on Linux, macOS, and Windows.
 
