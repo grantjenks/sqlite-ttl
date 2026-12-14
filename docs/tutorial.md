@@ -9,7 +9,7 @@ python -m pip install sqlite3ttl
 ```
 
 Wheels are available for Linux (glibc and musl), macOS 11+, and Windows,
-on x64 and ARM64. The bindings require Python 3.9+, SQLite 3.31+, and a
+on x64 and ARM64. The bindings require Python 3.11+, SQLite 3.31+, and a
 SQLite adapter with loadable extensions enabled. Official Windows CPython
 3.11+ supports extension loading. Some Python builds on macOS and Linux
 omit it. Check your interpreter:
