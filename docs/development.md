@@ -68,8 +68,8 @@ Python interpreter and is required before publication.
 
 The release workflow builds one source archive and uses cibuildwheel to
 build and test Linux (manylinux and musllinux), macOS, and Windows wheels
-for x64 and ARM64. Unix tests cover CPython 3.9–3.14; Windows tests cover
-3.11–3.14. SQLite extension loading must be available in the test interpreter.
+for x64 and ARM64. We test each wheel on CPython 3.11 through 3.15.
+SQLite extension loading must be available in the test interpreter.
 
 The publication job runs only on explicit dispatch after build and test jobs
 pass. It uses the PyPI Trusted Publisher in the `pypi` GitHub environment,
