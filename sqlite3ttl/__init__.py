@@ -5,7 +5,7 @@ import sqlite3
 import sys
 import threading
 
-__version__ = "0.5.0"
+__version__ = "0.4.1"
 __all__ = ["install", "load", "is_alive", "expires_at"]
 
 _install_lock = threading.Lock()
