@@ -12,4 +12,4 @@ recursive-include vendor *.h *.md
 global-exclude *.dylib *.so *.dll
 include LICENSE
 
-recursive-include docs *.md
+include docs/*.md docs/index.rst docs/conf.py docs/requirements.txt docs/_static/*.css

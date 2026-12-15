@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sqlite3ttl"
-version = "0.4.1"
+version = "0.4.2"
 description = "Automatic row expiration for ordinary SQLite tables"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -30,6 +30,7 @@ classifiers = [
 django = ["Django>=5.2"]
 
 [project.urls]
+Documentation = "https://grantjenks.com/docs/sqlite3ttl/"
 Repository = "https://github.com/grantjenks/sqlite-ttl"
 
 [project.scripts]

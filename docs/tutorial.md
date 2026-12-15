@@ -115,7 +115,7 @@ db.execute("SELECT ttl_clear('jobs', ?)", (1,))
 The row may already have been removed if renewal occurs after its expiration.
 Use transactions and handle that case in the application.
 
-#### Check Expiration
+### Check Expiration
 
 Maintenance deletes rows asynchronously. For a point-in-time check of a
 particular row, use the same primary key as when scheduling expiration:

@@ -27,6 +27,18 @@ make demo test PYTHON='uv run --no-project --python 3.14 python'
 
 On Windows, an MSVC C compiler is used by the Python package build.
 
+## Documentation
+
+Build the HTML documentation from the repository root with Python 3.11 or newer:
+
+```sh
+python -m pip install -r docs/requirements.txt
+python -m sphinx -W --keep-going -b html docs docs/_build/html
+```
+
+Open `docs/_build/html/index.html` to read the guide. Sphinx uses MyST to
+render the Markdown chapters and GJTheme to match grantjenks.com.
+
 ## Packaging
 
 Build a source distribution and a native wheel:

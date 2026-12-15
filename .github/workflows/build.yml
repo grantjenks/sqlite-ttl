@@ -38,6 +38,11 @@ jobs:
         with:
           version: "0.13.13"
           enable-cache: false
+      - name: Build documentation
+        if: runner.os == 'Linux'
+        run: >-
+          uv run --no-project --python 3.12 --with-requirements docs/requirements.txt
+          python -m sphinx -W --keep-going -b html docs docs/_build/html
       - name: Test native code using SQLite-enabled CPython
         if: runner.os != 'Windows'
         run: |

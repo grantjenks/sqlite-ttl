@@ -61,7 +61,7 @@ SELECT * FROM sessions;
 -- No rows.
 ```
 
-No additional predicate is required. See the [Tutorial](https://github.com/grantjenks/sqlite-ttl/blob/main/docs/tutorial.md)
+No additional predicate is required. See the [Tutorial](https://grantjenks.com/docs/sqlite3ttl/tutorial.html)
 for Windows builds and other ways of loading the extension.
 
 ### Python Bindings
@@ -106,12 +106,15 @@ through 3.15 on Linux, macOS, and Windows.
 
 ## Documentation
 
-- [Tutorial](https://github.com/grantjenks/sqlite-ttl/blob/main/docs/tutorial.md): Installation, row expiration, UUIDs, and maintenance.
-- [API Reference](https://github.com/grantjenks/sqlite-ttl/blob/main/docs/api.md): SQL functions and Python bindings.
-- [Implementation Details](https://github.com/grantjenks/sqlite-ttl/blob/main/docs/implementation.md): Metadata, background worker, and transactions.
-- [Performance](https://github.com/grantjenks/sqlite-ttl/blob/main/docs/performance.md): Benchmarks and tradeoffs.
-- [Development](https://github.com/grantjenks/sqlite-ttl/blob/main/docs/development.md): Building, testing, and releasing.
-- [Django Integration (Experimental)](https://github.com/grantjenks/sqlite-ttl/blob/main/docs/django.md): Optional connection setup, model bindings, and migration validation.
+Read the [SQLite TTL documentation](https://grantjenks.com/docs/sqlite3ttl/)
+on grantjenks.com.
+
+- [Tutorial](https://grantjenks.com/docs/sqlite3ttl/tutorial.html): Installation, row expiration, UUIDs, and maintenance.
+- [API Reference](https://grantjenks.com/docs/sqlite3ttl/api.html): SQL functions and Python bindings.
+- [Implementation Details](https://grantjenks.com/docs/sqlite3ttl/implementation.html): Metadata, background worker, and transactions.
+- [Performance](https://grantjenks.com/docs/sqlite3ttl/performance.html): Benchmarks and tradeoffs.
+- [Development](https://grantjenks.com/docs/sqlite3ttl/development.html): Building, testing, and releasing.
+- [Django Integration (Experimental)](https://grantjenks.com/docs/sqlite3ttl/django.html): Optional connection setup, model bindings, and migration validation.
 
 SQLite TTL is actively developed on [GitHub](https://github.com/grantjenks/sqlite-ttl).
 Please report bugs and suggestions in the [Issue Tracker](https://github.com/grantjenks/sqlite-ttl/issues).

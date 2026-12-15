@@ -146,7 +146,13 @@ commits the caller's transaction.
 
 ## Guarded Connections
 
-### sqlite3ttl.guard.guarded_connect(database, *args, max_lag_seconds=60, max_check_age_seconds=5, startup_timeout=3, on_stale='error', wait_timeout=3, **kwargs)
+### sqlite3ttl.guard.guarded_connect
+
+```python
+guarded_connect(database, *args, max_lag_seconds=60,
+                max_check_age_seconds=5, startup_timeout=3,
+                on_stale='error', wait_timeout=3, **kwargs)
+```
 
 Return a `GuardedConnection`, a subclass of the standard SQLite connection,
 for a writable, already-configured TTL database. SQLite connection arguments

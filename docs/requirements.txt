@@ -1,0 +1,3 @@
+Sphinx>=8
+gjtheme==1.1.0
+myst-parser>=4

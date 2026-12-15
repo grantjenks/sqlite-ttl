@@ -1,0 +1,23 @@
+/* Long function names and settings must fit the article on phones. */
+article {
+    overflow-wrap: anywhere;
+}
+article table.docutils {
+    max-width: 100%;
+}
+article table.docutils th,
+article table.docutils td:not(:first-child) {
+    overflow-wrap: normal;
+}
+@media (max-width: 480px) {
+    article table.docutils {
+        font-size: 0.9em;
+    }
+}
+.genindextable td {
+    display: block;
+    min-width: 100%;
+}
+.genindextable ul {
+    margin-block: 0;
+}
