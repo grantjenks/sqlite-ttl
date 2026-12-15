@@ -280,10 +280,12 @@ class TTLTests(unittest.TestCase):
         self.eventually([2,3])
 
     def test_close_and_reopen(self):
+        # Deadlines use whole seconds. A one-second TTL can expire
+        # between the commit and close when the clock ticks over.
         with self.db:
-            self.set(1, 1)
+            self.set(1, 2)
         self.db.close()
-        time.sleep(2)
+        time.sleep(2.3)
         with closing(sqlite3.connect(self.path)) as raw:
             self.assertEqual(raw.execute("SELECT count(*) FROM items").fetchone()[0],2)
         self.db = connect(self.path)
